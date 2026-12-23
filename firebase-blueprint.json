@@ -1,0 +1,155 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Owner profile and time-of-use electricity tariff preferences",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Owner UID", "maxLength": 128 },
+        "email": { "type": "string", "description": "Owner email", "maxLength": 320 },
+        "displayName": { "type": "string", "description": "Display name", "maxLength": 100 },
+        "tariff": { "type": "object", "description": "Peak/flat/valley electricity tariff config" },
+        "createdAt": { "type": "number", "description": "Creation epoch ms" },
+        "updatedAt": { "type": "number", "description": "Last update epoch ms" }
+      },
+      "required": ["ownerId", "tariff", "createdAt", "updatedAt"]
+    },
+    "Vehicle": {
+      "title": "Tesla Vehicle",
+      "description": "Bound Tesla vehicle metadata, latest telemetry snapshot, and active synced navigation state",
+      "type": "object",
+      "properties": {
+        "vehicleId": { "type": "string", "description": "Vehicle ID", "maxLength": 128 },
+        "ownerId": { "type": "string", "description": "Owner UID", "maxLength": 128 },
+        "vin": { "type": "string", "description": "17-char VIN", "maxLength": 32 },
+        "displayName": { "type": "string", "description": "Vehicle nickname", "maxLength": 80 },
+        "modelName": { "type": "string", "description": "Model 3/Y/S/X", "maxLength": 40 },
+        "region": { "type": "string", "description": "cn or global", "maxLength": 16 },
+        "coordMode": { "type": "string", "description": "auto_wgs84 or gcj02", "maxLength": 24 },
+        "telemetryStreamEnabled": { "type": "boolean", "description": "Whether 500ms high-freq stream is active" },
+        "updatedAt": { "type": "number", "description": "Epoch ms" }
+      },
+      "required": ["vehicleId", "ownerId", "vin", "displayName", "region", "coordMode", "updatedAt"]
+    },
+    "Trip": {
+      "title": "Driving Trip",
+      "description": "Archived D-to-P driving session with distance, Wh/km efficiency, regen energy, and route points",
+      "type": "object",
+      "properties": {
+        "tripId": { "type": "string", "description": "Trip ID", "maxLength": 64 },
+        "ownerId": { "type": "string", "description": "Owner UID", "maxLength": 128 },
+        "vehicleId": { "type": "string", "description": "Vehicle ID", "maxLength": 128 },
+        "distanceKm": { "type": "number", "description": "Trip distance in km" },
+        "energyUsedKwh": { "type": "number", "description": "Net energy used in kWh" },
+        "regenEnergyKwh": { "type": "number", "description": "Regenerated energy in kWh" },
+        "efficiencyWhPerKm": { "type": "number", "description": "Average consumption Wh/km" },
+        "startedAt": { "type": "number", "description": "Start epoch ms" },
+        "endedAt": { "type": "number", "description": "End epoch ms" }
+      },
+      "required": ["tripId", "ownerId", "vehicleId", "distanceKm", "energyUsedKwh", "startedAt", "endedAt"]
+    },
+    "ChargingSession": {
+      "title": "Charging Session",
+      "description": "Archived AC/DC charging session with time-of-use electricity cost calculation",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "description": "Session ID", "maxLength": 64 },
+        "ownerId": { "type": "string", "description": "Owner UID", "maxLength": 128 },
+        "vehicleId": { "type": "string", "description": "Vehicle ID", "maxLength": 128 },
+        "chargerType": { "type": "string", "description": "AC or DC", "maxLength": 8 },
+        "energyAddedKwh": { "type": "number", "description": "Added energy in kWh" },
+        "calculatedCost": { "type": "number", "description": "Calculated tariff cost" },
+        "startedAt": { "type": "number", "description": "Start epoch ms" },
+        "endedAt": { "type": "number", "description": "End epoch ms" }
+      },
+      "required": ["sessionId", "ownerId", "vehicleId", "chargerType", "energyAddedKwh", "calculatedCost", "endedAt"]
+    },
+    "BatterySnapshot": {
+      "title": "Battery Health Snapshot",
+      "description": "Historical battery state-of-health (SOH %) and equivalent cycle count snapshot",
+      "type": "object",
+      "properties": {
+        "snapshotId": { "type": "string", "description": "Snapshot ID", "maxLength": 96 },
+        "ownerId": { "type": "string", "description": "Owner UID", "maxLength": 128 },
+        "vehicleId": { "type": "string", "description": "Vehicle ID", "maxLength": 128 },
+        "sohPercent": { "type": "number", "description": "Battery SOH percentage" },
+        "equivalentCycles": { "type": "number", "description": "Equivalent charge cycles" },
+        "recordedAt": { "type": "number", "description": "Epoch ms" }
+      },
+      "required": ["snapshotId", "ownerId", "vehicleId", "sohPercent", "recordedAt"]
+    },
+    "Subscription": {
+      "title": "VIP Subscription",
+      "description": "Server-authoritative 15-day trial and VIP membership entitlement state",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Owner UID", "maxLength": 128 },
+        "status": { "type": "string", "description": "TRIAL, VIP_ACTIVE, or EXPIRED", "maxLength": 24 },
+        "planId": { "type": "string", "description": "Plan identifier", "maxLength": 24 },
+        "cockpitNavAllowed": { "type": "boolean", "description": "Whether cockpit navigation sync is unlocked" },
+        "updatedAt": { "type": "number", "description": "Epoch ms" }
+      },
+      "required": ["ownerId", "status", "planId", "cockpitNavAllowed", "updatedAt"]
+    },
+    "Order": {
+      "title": "Membership Order",
+      "description": "Server-recorded VIP membership payment order",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "description": "Order ID", "maxLength": 64 },
+        "ownerId": { "type": "string", "description": "Owner UID", "maxLength": 128 },
+        "planId": { "type": "string", "description": "Plan ID", "maxLength": 24 },
+        "amountCents": { "type": "number", "description": "Price in cents" },
+        "createdAt": { "type": "number", "description": "Epoch ms" }
+      },
+      "required": ["orderId", "ownerId", "planId", "amountCents", "createdAt"]
+    },
+    "DevicePairing": {
+      "title": "Spare Cockpit Pairing Code",
+      "description": "Server-only 6-digit single-use 5-minute pairing code for dedicated car spare phone",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "description": "6-digit numeric code", "maxLength": 6, "pattern": "^\\d{6}$" },
+        "ownerId": { "type": "string", "description": "Owner UID", "maxLength": 128 },
+        "vehicleId": { "type": "string", "description": "Vehicle ID", "maxLength": 128 },
+        "status": { "type": "string", "description": "PENDING or CLAIMED", "maxLength": 16 },
+        "expiresAt": { "type": "number", "description": "Expiry epoch ms" }
+      },
+      "required": ["code", "ownerId", "vehicleId", "status", "expiresAt"]
+    }
+  },
+  "firestore": {
+    "/userProfiles/{userId}": {
+      "schema": "UserProfile",
+      "description": "Private owner profile and electricity tariff settings"
+    },
+    "/vehicles/{vehicleId}": {
+      "schema": "Vehicle",
+      "description": "Owner-bound Tesla vehicles and latest telemetry snapshot"
+    },
+    "/trips/{tripId}": {
+      "schema": "Trip",
+      "description": "Archived driving trips per vehicle"
+    },
+    "/chargingSessions/{sessionId}": {
+      "schema": "ChargingSession",
+      "description": "Archived charging sessions and calculated tariff costs"
+    },
+    "/batterySnapshots/{snapshotId}": {
+      "schema": "BatterySnapshot",
+      "description": "Historical battery SOH snapshots"
+    },
+    "/subscriptions/{userId}": {
+      "schema": "Subscription",
+      "description": "Server-authoritative 15-day VIP trial and subscription status"
+    },
+    "/orders/{orderId}": {
+      "schema": "Order",
+      "description": "Server-recorded VIP membership purchase orders"
+    },
+    "/devicePairings/{code}": {
+      "schema": "DevicePairing",
+      "description": "Server-only 6-digit spare cockpit pairing codes"
+    }
+  }
+}

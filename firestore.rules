@@ -1,0 +1,82 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// 1. /userProfiles/{userId} -> ownerId: string (immutable, <=128), email: string|null (<=320), displayName: string|null (<=100), phone: string|null (<=32), wechatUnionId: string|null (<=128), appleSub: string|null (<=128), tariff: map, createdAt: number (immutable), updatedAt: number. Contains PII; owner single-doc get only, server-only writes via Admin SDK.
+// 2. /vehicles/{vehicleId} -> vehicleId: string (<=128), ownerId: string (<=128), vin: string (<=32), displayName: string (<=80), modelName: string (<=40), region: string, coordMode: string, telemetryStreamEnabled: bool, updatedAt: number. Owner read/list where ownerId == request.auth.uid; server-only writes via Admin SDK.
+// 3. /trips/{tripId} -> tripId: string (<=64), ownerId: string (<=128), vehicleId: string (<=128), distanceKm: number, energyUsedKwh: number, regenEnergyKwh: number, efficiencyWhPerKm: number, startedAt: number, endedAt: number. Owner read/list where ownerId == request.auth.uid; server-only writes via Admin SDK.
+// 4. /chargingSessions/{sessionId} -> sessionId: string (<=64), ownerId: string (<=128), vehicleId: string (<=128), chargerType: string, energyAddedKwh: number, calculatedCost: number, startedAt: number, endedAt: number. Owner read/list where ownerId == request.auth.uid; server-only writes via Admin SDK.
+// 5. /batterySnapshots/{snapshotId} -> snapshotId: string (<=96), ownerId: string (<=128), vehicleId: string (<=128), sohPercent: number, equivalentCycles: number, recordedAt: number. Owner read/list where ownerId == request.auth.uid; server-only writes via Admin SDK.
+// 6. /subscriptions/{userId} -> ownerId: string (<=128), status: string, planId: string, trialStartedAt: number, expiresAt: number|null, cockpitNavAllowed: bool, telemetryStreamEnabled: bool, updatedAt: number. Owner single-doc get only; server-only writes via Admin SDK to prevent trial/VIP forgery.
+// 7. /orders/{orderId} -> orderId: string (<=64), ownerId: string (<=128), planId: string, provider: string, amountCents: number, status: string, createdAt: number. Owner read/list where ownerId == request.auth.uid; server-only writes via Admin SDK.
+// 8. /devicePairings/{code} -> code: string (6 digits), ownerId: string, vehicleId: string, status: string, expiresAt: number. Strictly server-only (Admin SDK) for both read and write to prevent pairing code enumeration or hijacking.
+//
+// Access Matrix:
+// - /userProfiles/{userId}: get: owner (userId == request.auth.uid); list/create/update/delete: none (Admin SDK only)
+// - /subscriptions/{userId}: get: owner (userId == request.auth.uid); list/create/update/delete: none (Admin SDK only)
+// - /vehicles/{vehicleId}: get/list: owner (resource.data.ownerId == request.auth.uid); create/update/delete: none (Admin SDK only)
+// - /trips/{tripId}: get/list: owner (resource.data.ownerId == request.auth.uid); create/update/delete: none (Admin SDK only)
+// - /chargingSessions/{sessionId}: get/list: owner (resource.data.ownerId == request.auth.uid); create/update/delete: none (Admin SDK only)
+// - /batterySnapshots/{snapshotId}: get/list: owner (resource.data.ownerId == request.auth.uid); create/update/delete: none (Admin SDK only)
+// - /orders/{orderId}: get/list: owner (resource.data.ownerId == request.auth.uid); create/update/delete: none (Admin SDK only)
+// - /devicePairings/{code}: get/list/create/update/delete: none (Admin SDK only)
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isResourceOwner() {
+      return isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /userProfiles/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    match /subscriptions/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    match /vehicles/{vehicleId} {
+      allow get, list: if isResourceOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /trips/{tripId} {
+      allow get, list: if isResourceOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /chargingSessions/{sessionId} {
+      allow get, list: if isResourceOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /batterySnapshots/{snapshotId} {
+      allow get, list: if isResourceOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /orders/{orderId} {
+      allow get, list: if isResourceOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /devicePairings/{code} {
+      allow get, list, create, update, delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
