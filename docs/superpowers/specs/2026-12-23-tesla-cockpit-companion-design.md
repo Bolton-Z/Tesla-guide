@@ -102,8 +102,8 @@ flowchart LR
         TripEngine["行程·充电·SOH 分析引擎"]
         ControlSvc["远程控车与 OAuth/虚拟钥匙服务"]
         MemberSvc["多租户账号·双机配对·VIP 会员服务"]
-        WS["实时推送网关 (WebSocket)"]
-        DB[("PostgreSQL / SQLite 持久化")]
+        WS["实时推送网关 (Cloud Run WebSocket)"]
+        DB[("Firestore Enterprise 命名数据库")]
 
         Ingest --> NavSM --> WS
         Ingest --> TripEngine --> DB
@@ -198,11 +198,11 @@ flowchart LR
 3. **电池健康（Battery Health）**：
    - 基于车辆上报的 `NominalFullPackEnergyKwh` 与满电表显续航推算当前电池健康度（SOH %）、当前可用满电容量 vs 新车标称容量对比、历史健康衰减折线图、累计行驶里程与等效充放电循环次数。
 4. **我的与会员中心（Profile, Pairing & VIP）**：
-   - **平台独立账号与二期合并锚点** *(架构侧工程决策)*：采用独立于 Tesla OAuth 的一方账号体系，支持**「邮箱或手机号 + 密码」注册登录**（内置可插拔短信/邮件验证码接口，Phase 1 自用期无需依赖外部收费短信网关即可开箱使用，同时全球兼容大陆与海外车主）；用户表预留 `phone`、`wechat_unionid`、`apple_sub` 字段，保障解绑/换绑特斯拉车辆时不丢资产，且为 Phase 2 微信小程序一键合并账号打好锚点。
+   - **平台独立账号与二期合并锚点** *(Google Cloud 架构栈)*：采用独立于 Tesla OAuth 的 **Firebase Authentication（Google 登录）** 作为一方主账号体系，服务端统一通过 Firebase Admin SDK `verifyIdToken` 校验身份（无自建明文密码或自定义 JWT）；用户档案文档预留 `phone`、`wechatUnionId`、`appleSub` 字段，保障解绑/换绑特斯拉车辆时不丢资产，并为 Phase 2 微信小程序合并账号留好锚点。
    - **特斯拉官方授权管理**：引导跳转特斯拉官方 OAuth 登录页（自动适配中国区/国际区）及 Tesla App 虚拟钥匙一键配对状态检测，支持随时解绑。
-   - **车载备用机配对**：生成一次性 6 位配对码/二维码；车内备用机打开 App 选择「设为车载导航专机」后输入配对码即可自动完成绑定并永久锁定为全屏专机模式。
+   - **车载备用机配对**：主力机生成一次性 6 位配对码（存入 Firestore `devicePairings` 集合，5 分钟有效）；车内备用机打开 App 选择「设为车载导航专机」后输入配对码，服务端核销并签发带 `deviceRole: 'spare_cockpit'` 声明的 Firebase Custom Token 完成一键免密登录并锁定专机模式。
    - **VIP 会员订阅与试用/降级规则**：
-     - 数据模型内置 `MembershipPlan`（月卡 / 季卡 / 年卡 / 终身卡）、`Subscription`、`Order` 与权益校验中间件。
+     - 数据模型在 Firestore 命名数据库中内置 `subscriptions`、`orders` 与权益校验中间件。
      - **15 天全功能试用（用户拍板）**：新用户首次绑定特斯拉车辆后，系统自动激活 **15 天全功能 VIP 免费试用期**。
      - **到期锁定驾驶舱导航（用户拍板 + 架构侧成本保护决策）**：15 天试用期或付费 VIP 到期未续费时，**车载备用机专机模式下的「车机导航同步与全屏车道级驾驶舱导航」立即锁定不可用**（备用机屏幕展示到期提示与主力机续费二维码/引导）；同时 *(架构侧工程决策)* 后端自动退订该车辆的 500ms 高频驾驶舱导航遥测流以防 API 费用倒贴，主力机日常管家模式仍保留已存历史数据查看与打开 App 时的按需基础车况/控车能力以维持用户留存，一旦续费 VIP 即自动重新下发 `fleet_telemetry_config` 恢复毫秒级导航同步。
      - **支付网关交付深度** *(架构侧工程决策)*：适配“先自用、后商业化”节奏，Phase 1 交付完整的会员套餐与收银台界面、支付适配器接口层（`PaymentProvider` 抽象 + **沙盒模拟支付全闭环** + `AppleIAPVerifyAdapter` 与 `WeChatPayV3Adapter` 标准核销存根）以及**管理员 CLI/API 一键激活终身 VIP 工具**；待企业商户资质就绪后填入真实密钥即可切换正式线上收款。
@@ -213,7 +213,7 @@ flowchart LR
 
 以下工程实现细节不影响产品功能边界，由开发规划阶段直接定夺：
 
-- 后端具体 Web 框架（Fastify 或 Express）、ORM 选型（Prisma 或 Drizzle）及本地开发环境使用 SQLite 还是 Docker PostgreSQL（生产环境统一支持 PostgreSQL）。
+- 云端运行时采用 Google Cloud Run（Node.js 22 标准 HTTP/Express + `ws`，监听 `$PORT` 默认 `8080`，无自定义 `Dockerfile`，直接源码上传部署并同时托管在线 Web 管家/模拟器控制台与 Tesla 虚拟钥匙公钥端点）+ Firestore Enterprise 命名数据库（配套 `firestore.rules` 安全规则审计）。
 - WebSocket 帧协议具体字段命名、心跳间隔（建议 15～30 秒）与断线指数退避重连参数。
-- 主力机管家界面的具体视觉色值、圆角间距与图表库选型（默认采用符合特斯拉车载美学的深色主题 + 浅色模式适配）。
+- 客户端视觉色值、圆角间距与图表库选型（默认采用符合特斯拉车载美学的深色主题 + 浅色模式适配，界面文案专注于车主领域功能，不展示底层云数据库或框架技术栈字样）。
 - 单元测试、状态机边界测试与车辆模拟器脚本的具体目录组织。
