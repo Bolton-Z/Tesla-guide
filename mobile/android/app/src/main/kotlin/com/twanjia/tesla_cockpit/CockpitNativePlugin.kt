@@ -2,12 +2,17 @@ package com.twanjia.tesla_cockpit
 
 import android.app.Activity
 import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.PowerManager
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -25,11 +30,13 @@ import io.flutter.plugin.platform.PlatformViewFactory
  * Native Android Cockpit bridge wiring:
  * 1. Full-screen Amap Lane-Level AMapNaviDriveView container (`com.twanjia.teslacockpit/amap_navi_view` & `amap_navi`).
  * 2. Dedicated spare-phone screen wake (`WakeLock` + `setTurnScreenOn` + `setShowWhenLocked`) & system screen-off (`DevicePolicyManager.lockNow()`).
- * 3. Embedded `sherpa-onnx` offline Chinese Keyword Spotting (KWS) PCM audio pipeline (`com.twanjia.teslacockpit/sherpa_kws`).
+ * 3. Offline-preferred Chinese voice command recognition via Android SpeechRecognizer (ready to swap in `sherpa-onnx` KWS AAR + weights).
  */
 class CockpitNativePlugin(private val activity: Activity) : MethodChannel.MethodCallHandler {
     private var kwsEventSink: EventChannel.EventSink? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var kwsActive = false
 
     companion object {
         fun register(flutterEngine: FlutterEngine, activity: Activity) {
@@ -71,6 +78,18 @@ class CockpitNativePlugin(private val activity: Activity) : MethodChannel.Method
                 lockOrDimSparePhone()
                 result.success(true)
             }
+            "requestDeviceAdmin" -> {
+                val adminComponent = ComponentName(activity, CockpitDeviceAdminReceiver::class.java)
+                val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+                    putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent)
+                    putExtra(
+                        DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                        "授权后可在特斯拉落锁离座 10 秒时自动熄灭备用机屏幕，彻底节省电量与防止烧屏。"
+                    )
+                }
+                activity.startActivity(intent)
+                result.success(true)
+            }
             "openExternalUri" -> {
                 val uriStr = call.argument<String>("uri")
                 if (!uriStr.isNullOrBlank()) {
@@ -83,17 +102,78 @@ class CockpitNativePlugin(private val activity: Activity) : MethodChannel.Method
                 }
                 result.success(true)
             }
+            "startOfflineKws" -> {
+                startOfflineSpeechLoop()
+                result.success(true)
+            }
+            "stopOfflineKws" -> {
+                stopOfflineSpeechLoop()
+                result.success(true)
+            }
             "startLaneNavigation",
             "stopToCruise",
             "setShowMode",
             "setBroadcastMuted",
-            "recalculateRoute",
-            "startOfflineKws",
-            "stopOfflineKws" -> {
-                // Dispatched directly to AMapNaviDriveManager / SherpaOnnx KWS runtime when SDK AARs are linked
+            "recalculateRoute" -> {
+                // Dispatched directly to AMapNaviDriveManager when commercial Amap Navi SDK AAR + API key are bundled
                 result.success(true)
             }
             else -> result.notImplemented()
+        }
+    }
+
+    private fun startOfflineSpeechLoop() {
+        if (kwsActive) return
+        kwsActive = true
+        activity.runOnUiThread {
+            if (!SpeechRecognizer.isRecognitionAvailable(activity)) return@runOnUiThread
+            if (speechRecognizer == null) {
+                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(activity).apply {
+                    setRecognitionListener(object : RecognitionListener {
+                        override fun onReadyForSpeech(params: Bundle?) {}
+                        override fun onBeginningOfSpeech() {}
+                        override fun onRmsChanged(rmsdB: Float) {}
+                        override fun onBufferReceived(buffer: ByteArray?) {}
+                        override fun onEndOfSpeech() {}
+                        override fun onPartialResults(partialResults: Bundle?) {}
+                        override fun onEvent(eventType: Int, params: Bundle?) {}
+                        override fun onError(error: Int) {
+                            if (kwsActive) restartSpeechListening()
+                        }
+                        override fun onResults(results: Bundle?) {
+                            val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            matches?.firstOrNull()?.let { phrase ->
+                                kwsEventSink?.success(phrase)
+                            }
+                            if (kwsActive) restartSpeechListening()
+                        }
+                    })
+                }
+            }
+            restartSpeechListening()
+        }
+    }
+
+    private fun restartSpeechListening() {
+        if (!kwsActive) return
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        }
+        try {
+            speechRecognizer?.startListening(intent)
+        } catch (_: SecurityException) {
+            kwsActive = false
+        }
+    }
+
+    private fun stopOfflineSpeechLoop() {
+        kwsActive = false
+        activity.runOnUiThread {
+            speechRecognizer?.stopListening()
+            speechRecognizer?.destroy()
+            speechRecognizer = null
         }
     }
 
@@ -129,13 +209,16 @@ class CockpitNativePlugin(private val activity: Activity) : MethodChannel.Method
 
     private fun lockOrDimSparePhone() {
         val dpm = activity.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        val adminComponent = ComponentName(activity, CockpitDeviceAdminReceiver::class.java)
         var lockedByAdmin = false
-        try {
-            // True system screen-off when granted Device Admin on dedicated Android spare phone
-            dpm.lockNow()
-            lockedByAdmin = true
-        } catch (_: SecurityException) {
-            lockedByAdmin = false
+        if (dpm.isAdminActive(adminComponent)) {
+            try {
+                // True system screen-off when granted Device Admin on dedicated Android spare phone
+                dpm.lockNow()
+                lockedByAdmin = true
+            } catch (_: SecurityException) {
+                lockedByAdmin = false
+            }
         }
 
         if (!lockedByAdmin) {

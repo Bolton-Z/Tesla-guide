@@ -47,6 +47,7 @@ export { InMemoryAppDataStore };
 export interface AppDependencies {
   dataStore: AppDataStore;
   nowFn?: () => number;
+  timerFlushIntervalMs?: number;
   verifyToken?: (token: string) => Promise<VerifiedCaller>;
   mintCustomToken?: (
     uid: string,
@@ -58,6 +59,29 @@ interface VehicleRuntimeEngine {
   navSm: NavigationSyncStateMachine;
   powerEval: PresencePowerEvaluator;
   analytics: TelemetrySessionAggregator;
+}
+
+function asyncRoute(
+  handler: (req: Request, res: Response, next: NextFunction) => Promise<unknown>,
+): (req: Request, res: Response, next: NextFunction) => void {
+  return (req, res, next) => {
+    Promise.resolve(handler(req, res, next)).catch(next);
+  };
+}
+
+function timingSafeKeyEquals(provided: string, expected: string): boolean {
+  const hashA = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
 }
 
 export function createServerApp(deps: AppDependencies): {
@@ -74,15 +98,21 @@ export function createServerApp(deps: AppDependencies): {
   const wechatPay = new WeChatPayV3Adapter();
 
   const engines = new Map<string, VehicleRuntimeEngine>();
-  function getEngine(vehicleId: string): VehicleRuntimeEngine {
-    let eng = engines.get(vehicleId);
+  const pairingAttemptsByIp = new Map<string, number[]>();
+
+  function getOrHydrateEngine(vehicle: VehicleRecord): VehicleRuntimeEngine {
+    let eng = engines.get(vehicle.vehicleId);
     if (!eng) {
+      const navSm = new NavigationSyncStateMachine();
+      navSm.seedActiveDestination(vehicle.activeNav);
+      const powerEval = new PresencePowerEvaluator();
+      powerEval.seedFromTick(vehicle.latestTick);
       eng = {
-        navSm: new NavigationSyncStateMachine(),
-        powerEval: new PresencePowerEvaluator(),
+        navSm,
+        powerEval,
         analytics: new TelemetrySessionAggregator(),
       };
-      engines.set(vehicleId, eng);
+      engines.set(vehicle.vehicleId, eng);
     }
     return eng;
   }
@@ -101,7 +131,7 @@ export function createServerApp(deps: AppDependencies): {
       }
       const nowMs = nowFn();
       const entitlement = await membership.evaluateEntitlement(uid, nowMs);
-      const eng = getEngine(vehicleId);
+      const eng = getOrHydrateEngine(vehicle);
       const navSnap = eng.navSm.getSnapshot();
       const frames: WsServerFrame[] = [
         {
@@ -114,7 +144,7 @@ export function createServerApp(deps: AppDependencies): {
           timestampMs: nowMs,
         },
       ];
-      if (role === 'spare_cockpit' && !entitlement.cockpitNavAllowed) {
+      if (!entitlement.cockpitNavAllowed && role === 'spare_cockpit') {
         frames.push({
           type: 'ENTITLEMENT_LOCKED',
           reason: '15 天免费试用或 VIP 会员已到期，车载同步导航已锁定，请在随身主力机续费 VIP 后立即恢复。',
@@ -126,12 +156,72 @@ export function createServerApp(deps: AppDependencies): {
     },
   });
 
+  let flushingTimers = false;
+  async function flushAllDueTimers(): Promise<void> {
+    if (flushingTimers) return;
+    flushingTimers = true;
+    try {
+      const nowMs = nowFn();
+      for (const [vehicleId, eng] of Array.from(engines.entries())) {
+        const powerEvt = eng.powerEval.flushDueTimers(nowMs);
+        if (powerEvt) {
+          wsHub.broadcastToVehicle(vehicleId, {
+            type: powerEvt.action,
+            power: powerEvt,
+            timestampMs: nowMs,
+          });
+        }
+        const navEvt = eng.navSm.flushDueTimers(nowMs);
+        if (navEvt) {
+          const vehicle = await deps.dataStore.getVehicle(vehicleId);
+          if (vehicle) {
+            const entitlement = await membership.evaluateEntitlement(vehicle.ownerId, nowMs);
+            await deps.dataStore.saveVehicle({
+              ...vehicle,
+              activeNav: eng.navSm.getSnapshot().active,
+              updatedAt: nowMs,
+            });
+            wsHub.broadcastToVehicle(
+              vehicleId,
+              {
+                type: navEvt.type,
+                event: navEvt,
+                timestampMs: nowMs,
+              },
+              { entitlement },
+            );
+          }
+        }
+      }
+    } catch {
+      // Keep periodic flusher resilient against transient store hiccups
+    } finally {
+      flushingTimers = false;
+    }
+  }
+
+  const flushIntervalMs = Math.max(15, deps.timerFlushIntervalMs ?? 500);
+  const flushTimer = setInterval(() => {
+    void flushAllDueTimers();
+  }, flushIntervalMs);
+  flushTimer.unref();
+
+  const origClose = httpServer.close.bind(httpServer);
+  httpServer.close = ((cb?: (err?: Error) => void) => {
+    clearInterval(flushTimer);
+    wsHub.close();
+    if (typeof httpServer.closeAllConnections === 'function') {
+      httpServer.closeAllConnections();
+    }
+    return origClose(cb);
+  }) as typeof httpServer.close;
+
   async function ingestTickForVehicle(
     vehicle: VehicleRecord,
     tick: TelemetryTick,
     tariff: TariffConfig,
   ): Promise<VehicleRecord> {
-    const eng = getEngine(vehicle.vehicleId);
+    const eng = getOrHydrateEngine(vehicle);
     const entitlement = await membership.evaluateEntitlement(vehicle.ownerId, tick.timestampMs);
 
     const powerEvt = eng.powerEval.ingest({
@@ -217,279 +307,533 @@ export function createServerApp(deps: AppDependencies): {
     res.json({ plans: MEMBERSHIP_PLANS });
   });
 
-  // Unauthenticated pairing code claim endpoint for dedicated car spare phone
-  app.post('/api/pairing/claim', async (req, res) => {
-    try {
-      const code = String(req.body?.code ?? '');
-      const deviceId = String(req.body?.deviceId ?? `spare_${crypto.randomUUID().slice(0, 6)}`);
+  // Unauthenticated pairing code claim endpoint for dedicated car spare phone (IP rate-limited)
+  app.post(
+    '/api/pairing/claim',
+    asyncRoute(async (req, res) => {
+      const ip = String(req.ip || req.socket.remoteAddress || 'local');
       const nowMs = nowFn();
-      const claimed = await membership.claimPairingCode(code, deviceId, nowMs);
-      const customToken = await mintToken(claimed.ownerId, {
-        deviceRole: 'spare_cockpit',
-        deviceId,
-        vehicleId: claimed.vehicleId,
-      });
-      res.json({
-        customToken,
-        ownerId: claimed.ownerId,
-        vehicleId: claimed.vehicleId,
-        deviceRole: 'spare_cockpit',
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'PAIRING_CLAIM_FAILED';
-      const status = msg.includes('EXPIRED') || msg.includes('USED') || msg.includes('NOT_FOUND') ? 400 : 500;
-      res.status(status).json({ error: msg });
-    }
-  });
+      const recent = (pairingAttemptsByIp.get(ip) ?? []).filter((ts) => nowMs - ts < 60_000);
+      if (recent.length >= 12) {
+        res.status(429).json({ error: 'PAIRING_RATE_LIMITED' });
+        return;
+      }
+      recent.push(nowMs);
+      pairingAttemptsByIp.set(ip, recent);
+
+      try {
+        const code = String(req.body?.code ?? '');
+        const deviceId = String(req.body?.deviceId ?? `spare_${crypto.randomUUID().slice(0, 6)}`);
+        const claimed = await membership.claimPairingCode(code, deviceId, nowMs);
+        const customToken = await mintToken(claimed.ownerId, {
+          deviceRole: 'spare_cockpit',
+          deviceId,
+          vehicleId: claimed.vehicleId,
+        });
+        res.json({
+          customToken,
+          ownerId: claimed.ownerId,
+          vehicleId: claimed.vehicleId,
+          deviceRole: 'spare_cockpit',
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'PAIRING_CLAIM_FAILED';
+        const status =
+          msg.includes('EXPIRED') || msg.includes('USED') || msg.includes('NOT_FOUND') ? 400 : 500;
+        res.status(status).json({ error: msg });
+      }
+    }),
+  );
+
+  // Tesla OAuth callback confirmation route
+  app.get(
+    '/api/tesla/oauth/callback',
+    asyncRoute(async (req, res) => {
+      const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+      const state = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+      let linkedLabel = '待关联车辆';
+      if (code && state) {
+        const vehicle = await deps.dataStore.getVehicle(state);
+        if (vehicle) {
+          await deps.dataStore.saveVehicle({
+            ...vehicle,
+            teslaAuthorized: true,
+            updatedAt: nowFn(),
+          });
+          linkedLabel = `${vehicle.displayName} (${vehicle.vin.slice(-6)})`;
+        } else {
+          linkedLabel = state;
+        }
+      }
+      const safeLabel = escapeHtml(linkedLabel);
+      res
+        .status(200)
+        .type('text/html; charset=utf-8')
+        .send(
+          `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>特斯拉授权完成</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b0e14;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}.card{max-width:420px;padding:32px;border-radius:18px;background:#131822;border:1px solid rgba(255,255,255,.1);text-align:center}a{display:inline-block;margin-top:20px;padding:10px 20px;border-radius:10px;background:#3b82f6;color:#fff;text-decoration:none;font-weight:700}</style></head><body><div class="card"><h2>特斯拉账号授权已收到</h2><p>车辆：${safeLabel}</p><p>${code ? '授权状态已同步，请返回「特玩智驾」继续使用。' : '未检测到授权码，请重试授权流程。'}</p><a href="/">返回特玩智驾控制台</a></div></body></html>`,
+        );
+    }),
+  );
 
   // Auth middleware for protected routes
   interface AuthedRequest extends Request {
     caller?: VerifiedCaller;
   }
 
-  async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
-    try {
-      const header = req.headers.authorization || '';
-      const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
-      if (!token) {
-        res.status(401).json({ error: 'MISSING_AUTH_TOKEN' });
-        return;
-      }
-      req.caller = await verifyToken(token);
-      next();
-    } catch {
-      res.status(401).json({ error: 'INVALID_AUTH_TOKEN' });
+  function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+    const header = req.headers.authorization || '';
+    const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    if (!token) {
+      res.status(401).json({ error: 'MISSING_AUTH_TOKEN' });
+      return;
     }
+    verifyToken(token)
+      .then((caller) => {
+        req.caller = caller;
+        next();
+      })
+      .catch(() => {
+        res.status(401).json({ error: 'INVALID_AUTH_TOKEN' });
+      });
   }
 
-  app.get('/api/me', requireAuth, async (req: AuthedRequest, res) => {
-    const caller = req.caller!;
-    const nowMs = nowFn();
-    const profile = await deps.dataStore.getOrCreateUserProfile(caller.uid, caller.email, caller.displayName ?? null);
-    const vehicles = await deps.dataStore.listVehiclesByOwner(caller.uid);
-    const subscription = await deps.dataStore.getSubscription(caller.uid);
-    const entitlement = await membership.evaluateEntitlement(caller.uid, nowMs);
-    const orders = await deps.dataStore.listOrders(caller.uid);
-    res.json({ profile, vehicles, subscription, entitlement, orders, plans: MEMBERSHIP_PLANS });
-  });
-
-  app.post('/api/vehicles/bind', requireAuth, async (req: AuthedRequest, res) => {
-    const caller = req.caller!;
-    const nowMs = nowFn();
-    const profile = await deps.dataStore.getOrCreateUserProfile(caller.uid, caller.email, caller.displayName ?? null);
-
-    const vin = String(req.body?.vin || 'LRW3E7FA9PC680001').toUpperCase().trim();
-    const region: TeslaRegion = req.body?.region === 'global' ? 'global' : 'cn';
-    const coordMode: CoordMode = req.body?.coordMode === 'gcj02' ? 'gcj02' : 'auto_wgs84';
-    const originalPackKwh = Number(req.body?.originalPackKwh || 66.0);
-    const vehicleId = `veh_${vin.slice(-8).toLowerCase()}_${caller.uid.slice(0, 6)}`;
-
-    const trialResult = await membership.activateTrialOnFirstBind(caller.uid, vehicleId, nowMs);
-
-    let vehicle: VehicleRecord = {
-      vehicleId,
-      ownerId: caller.uid,
-      vin,
-      displayName: String(req.body?.displayName || '我的特斯拉').trim(),
-      modelName: String(req.body?.modelName || 'Model Y').trim(),
-      region,
-      coordMode,
-      virtualKeyPaired: true,
-      telemetryStreamEnabled: trialResult.telemetryStreamEnabled,
-      teslaAuthorized: true,
-      originalPackKwh,
-      latestTick: null,
-      activeNav: null,
-      updatedAt: nowMs,
-    };
-
-    const initialTick = createInitialVehicleTick(vehicle, nowMs);
-    vehicle = await ingestTickForVehicle(vehicle, initialTick, profile.tariff);
-
-    const initialSoh = computeBatteryHealthSnapshot({
-      ownerId: caller.uid,
-      vehicleId,
-      recordedAt: nowMs,
-      odometerKm: initialTick.odometerKm,
-      nominalFullPackKwh: initialTick.nominalFullPackKwh,
-      originalPackKwh,
-      lifetimeEnergyChargedKwh: initialTick.lifetimeEnergyChargedKwh,
-    });
-    await deps.dataStore.saveBatterySnapshot(initialSoh);
-
-    const hostHeader = req.get('host') || 'localhost:8080';
-    const oauthUrl = buildTeslaOAuthAuthorizeUrl({
-      region,
-      clientId: process.env.TESLA_CLIENT_ID || 'tesla_3p_client_configured_in_env',
-      redirectUri: `https://${hostHeader}/api/tesla/oauth/callback`,
-      state: vehicleId,
-    });
-    const virtualKeyUrl = buildVirtualKeyPairingUrl(region, hostHeader);
-
-    res.json({
-      vehicle,
-      subscription: trialResult.subscription,
-      oauthUrl,
-      virtualKeyUrl,
-    });
-  });
-
-  app.delete('/api/vehicles/:vehicleId', requireAuth, async (req: AuthedRequest, res) => {
-    const caller = req.caller!;
-    const ok = await deps.dataStore.deleteVehicle(String(req.params.vehicleId), caller.uid);
-    if (!ok) {
-      res.status(404).json({ error: 'VEHICLE_NOT_FOUND' });
+  function requireCompanionOwner(req: AuthedRequest, res: Response, next: NextFunction): void {
+    if (req.caller?.deviceRole === 'spare_cockpit') {
+      res.status(403).json({ error: 'SPARE_COCKPIT_FORBIDDEN' });
       return;
     }
-    res.json({ deleted: true });
-  });
+    next();
+  }
 
-  app.get('/api/vehicles/:vehicleId/dashboard', requireAuth, async (req: AuthedRequest, res) => {
-    const caller = req.caller!;
-    const vehicleId = String(req.params.vehicleId);
-    const vehicle = await deps.dataStore.getVehicle(vehicleId);
-    if (!vehicle || vehicle.ownerId !== caller.uid) {
-      res.status(404).json({ error: 'VEHICLE_NOT_FOUND' });
-      return;
-    }
-    const nowMs = nowFn();
-    const entitlement = await membership.evaluateEntitlement(caller.uid, nowMs);
-    const eng = getEngine(vehicleId);
-    res.json({
-      vehicle: {
-        ...vehicle,
-        telemetryStreamEnabled: entitlement.telemetryStreamEnabled,
-      },
-      timeline24h: eng.analytics.get24hTimeline(nowMs),
-      navSnapshot: eng.navSm.getSnapshot(),
-      powerState: eng.powerEval.getState(),
-      entitlement,
-    });
-  });
-
-  app.post('/api/vehicles/:vehicleId/command', requireAuth, async (req: AuthedRequest, res) => {
-    const caller = req.caller!;
-    const vehicleId = String(req.params.vehicleId);
-    const vehicle = await deps.dataStore.getVehicle(vehicleId);
-    if (!vehicle || vehicle.ownerId !== caller.uid) {
-      res.status(404).json({ error: 'VEHICLE_NOT_FOUND' });
-      return;
-    }
-    const nowMs = nowFn();
-    const profile = await deps.dataStore.getOrCreateUserProfile(caller.uid, caller.email);
-    const baseTick = vehicle.latestTick ?? createInitialVehicleTick(vehicle, nowMs);
-    const command = String(req.body?.command || '');
-    const payload = (req.body?.payload as Record<string, unknown> | undefined) ?? {};
-    const { nextTick, message } = applyRemoteVehicleCommand(baseTick, command, payload, nowMs);
-    const updatedVehicle = await ingestTickForVehicle(vehicle, nextTick, profile.tariff);
-    res.json({ ok: true, message, vehicle: updatedVehicle });
-  });
-
-  app.get('/api/vehicles/:vehicleId/reports', requireAuth, async (req: AuthedRequest, res) => {
-    const caller = req.caller!;
-    const vehicleId = String(req.params.vehicleId);
-    const vehicle = await deps.dataStore.getVehicle(vehicleId);
-    if (!vehicle || vehicle.ownerId !== caller.uid) {
-      res.status(404).json({ error: 'VEHICLE_NOT_FOUND' });
-      return;
-    }
-    const [trips, chargingSessions, batterySnapshots, profile] = await Promise.all([
-      deps.dataStore.listTrips(vehicleId, caller.uid),
-      deps.dataStore.listChargingSessions(vehicleId, caller.uid),
-      deps.dataStore.listBatterySnapshots(vehicleId, caller.uid),
-      deps.dataStore.getOrCreateUserProfile(caller.uid, caller.email),
-    ]);
-    res.json({ trips, chargingSessions, batterySnapshots, tariff: profile.tariff });
-  });
-
-  app.put('/api/settings/tariff', requireAuth, async (req: AuthedRequest, res) => {
-    const caller = req.caller!;
-    const incoming = req.body as Partial<TariffConfig>;
-    const current = (await deps.dataStore.getOrCreateUserProfile(caller.uid, caller.email)).tariff;
-    const nextTariff: TariffConfig = {
-      currency: incoming.currency || current.currency,
-      peakPricePerKwh: Number(incoming.peakPricePerKwh ?? current.peakPricePerKwh),
-      flatPricePerKwh: Number(incoming.flatPricePerKwh ?? current.flatPricePerKwh),
-      valleyPricePerKwh: Number(incoming.valleyPricePerKwh ?? current.valleyPricePerKwh),
-      peakWindows: Array.isArray(incoming.peakWindows) ? incoming.peakWindows : current.peakWindows,
-      valleyWindows: Array.isArray(incoming.valleyWindows) ? incoming.valleyWindows : current.valleyWindows,
-    };
-    const updated = await deps.dataStore.updateUserTariff(caller.uid, nextTariff);
-    res.json({ tariff: updated.tariff });
-  });
-
-  app.post('/api/pairing/create', requireAuth, async (req: AuthedRequest, res) => {
-    const caller = req.caller!;
-    const vehicleId = String(req.body?.vehicleId || '');
-    const vehicle = await deps.dataStore.getVehicle(vehicleId);
-    if (!vehicle || vehicle.ownerId !== caller.uid) {
-      res.status(404).json({ error: 'VEHICLE_NOT_FOUND' });
-      return;
-    }
-    const pairing = await membership.createPairingCode(caller.uid, vehicleId, nowFn());
-    res.json(pairing);
-  });
-
-  app.post('/api/membership/checkout', requireAuth, async (req: AuthedRequest, res) => {
-    try {
+  app.get(
+    '/api/me',
+    requireAuth,
+    asyncRoute(async (req: AuthedRequest, res) => {
       const caller = req.caller!;
-      const planId = String(req.body?.planId || 'YEARLY') as Exclude<PlanId, 'TRIAL_15D'>;
-      const providerName = String(req.body?.provider || 'SANDBOX');
-      const receiptOrToken = String(req.body?.receiptOrToken || '');
       const nowMs = nowFn();
+      const profile = await deps.dataStore.getOrCreateUserProfile(
+        caller.uid,
+        caller.email,
+        caller.displayName ?? null,
+      );
+      const allVehicles = await deps.dataStore.listVehiclesByOwner(caller.uid);
+      const vehicles =
+        caller.deviceRole === 'spare_cockpit' && caller.vehicleId
+          ? allVehicles.filter((v) => v.vehicleId === caller.vehicleId)
+          : allVehicles;
+      const subscription = await deps.dataStore.getSubscription(caller.uid);
+      const entitlement = await membership.evaluateEntitlement(caller.uid, nowMs);
+      const orders = await deps.dataStore.listOrders(caller.uid);
+      res.json({ profile, vehicles, subscription, entitlement, orders, plans: MEMBERSHIP_PLANS });
+    }),
+  );
 
-      let subscription;
-      if (providerName === 'APPLE_IAP') {
-        subscription = await membership.purchaseWithProvider(caller.uid, planId, appleIap, receiptOrToken, nowMs);
-      } else if (providerName === 'WECHAT_PAY') {
-        subscription = await membership.purchaseWithProvider(caller.uid, planId, wechatPay, receiptOrToken, nowMs);
-      } else {
-        subscription = await membership.purchaseWithSandbox(caller.uid, planId, nowMs);
+  app.post(
+    '/api/vehicles/bind',
+    requireAuth,
+    requireCompanionOwner,
+    asyncRoute(async (req: AuthedRequest, res) => {
+      const caller = req.caller!;
+      const nowMs = nowFn();
+      const profile = await deps.dataStore.getOrCreateUserProfile(
+        caller.uid,
+        caller.email,
+        caller.displayName ?? null,
+      );
+
+      const vin = String(req.body?.vin || 'LRW3E7FA9PC680001').toUpperCase().trim();
+      const region: TeslaRegion = req.body?.region === 'global' ? 'global' : 'cn';
+      const coordMode: CoordMode = req.body?.coordMode === 'gcj02' ? 'gcj02' : 'auto_wgs84';
+      const originalPackKwh =
+        req.body?.originalPackKwh === undefined ? 66.0 : Number(req.body.originalPackKwh);
+      if (!Number.isFinite(originalPackKwh) || originalPackKwh < 20 || originalPackKwh > 250) {
+        res.status(400).json({ error: 'INVALID_ORIGINAL_PACK_KWH' });
+        return;
       }
+
+      const ownerHash = crypto
+        .createHash('sha256')
+        .update(`${caller.uid}:${vin}`)
+        .digest('hex')
+        .slice(0, 10);
+      const vehicleId = `veh_${vin.slice(-6).toLowerCase()}_${ownerHash}`;
+      const existingVehicle = await deps.dataStore.getVehicle(vehicleId);
+      if (existingVehicle && existingVehicle.ownerId !== caller.uid) {
+        res.status(409).json({ error: 'VEHICLE_ID_CONFLICT' });
+        return;
+      }
+
+      const trialResult = await membership.activateTrialOnFirstBind(caller.uid, vehicleId, nowMs);
+
+      let vehicle: VehicleRecord = {
+        vehicleId,
+        ownerId: caller.uid,
+        vin,
+        displayName: String(req.body?.displayName || '我的特斯拉').trim(),
+        modelName: String(req.body?.modelName || 'Model Y').trim(),
+        region,
+        coordMode,
+        virtualKeyPaired: true,
+        telemetryStreamEnabled: trialResult.telemetryStreamEnabled,
+        teslaAuthorized: true,
+        originalPackKwh,
+        latestTick: null,
+        activeNav: null,
+        updatedAt: nowMs,
+      };
+
+      const initialTick = createInitialVehicleTick(vehicle, nowMs);
+      vehicle = await ingestTickForVehicle(vehicle, initialTick, profile.tariff);
+
+      const initialSoh = computeBatteryHealthSnapshot({
+        ownerId: caller.uid,
+        vehicleId,
+        recordedAt: nowMs,
+        odometerKm: initialTick.odometerKm,
+        nominalFullPackKwh: initialTick.nominalFullPackKwh,
+        originalPackKwh,
+        lifetimeEnergyChargedKwh: initialTick.lifetimeEnergyChargedKwh,
+      });
+      await deps.dataStore.saveBatterySnapshot(initialSoh);
+
+      const hostHeader = req.get('host') || 'localhost:8080';
+      const oauthUrl = buildTeslaOAuthAuthorizeUrl({
+        region,
+        clientId: process.env.TESLA_CLIENT_ID || 'tesla_3p_client_configured_in_env',
+        redirectUri: `https://${hostHeader}/api/tesla/oauth/callback`,
+        state: vehicleId,
+      });
+      const virtualKeyUrl = buildVirtualKeyPairingUrl(region, hostHeader);
+
+      res.json({
+        vehicle,
+        subscription: trialResult.subscription,
+        oauthUrl,
+        virtualKeyUrl,
+      });
+    }),
+  );
+
+  app.put(
+    '/api/vehicles/:vehicleId/settings',
+    requireAuth,
+    requireCompanionOwner,
+    asyncRoute(async (req: AuthedRequest, res) => {
+      const caller = req.caller!;
+      const vehicleId = String(req.params.vehicleId);
+      const vehicle = await deps.dataStore.getVehicle(vehicleId);
+      if (!vehicle || vehicle.ownerId !== caller.uid) {
+        res.status(404).json({ error: 'VEHICLE_NOT_FOUND' });
+        return;
+      }
+
+      let nextCoordMode: CoordMode = vehicle.coordMode;
+      if (req.body?.coordMode !== undefined) {
+        if (req.body.coordMode !== 'auto_wgs84' && req.body.coordMode !== 'gcj02') {
+          res.status(400).json({ error: 'INVALID_COORD_MODE' });
+          return;
+        }
+        nextCoordMode = req.body.coordMode;
+      }
+
+      const nextDisplayName =
+        typeof req.body?.displayName === 'string' && req.body.displayName.trim()
+          ? req.body.displayName.trim()
+          : vehicle.displayName;
+
+      const updated: VehicleRecord = {
+        ...vehicle,
+        coordMode: nextCoordMode,
+        displayName: nextDisplayName,
+        updatedAt: nowFn(),
+      };
+      await deps.dataStore.saveVehicle(updated);
+      getOrHydrateEngine(updated);
+      res.json({ ok: true, vehicle: updated });
+    }),
+  );
+
+  app.delete(
+    '/api/vehicles/:vehicleId',
+    requireAuth,
+    requireCompanionOwner,
+    asyncRoute(async (req: AuthedRequest, res) => {
+      const caller = req.caller!;
+      const vehicleId = String(req.params.vehicleId);
+      const ok = await deps.dataStore.deleteVehicle(vehicleId, caller.uid);
+      if (!ok) {
+        res.status(404).json({ error: 'VEHICLE_NOT_FOUND' });
+        return;
+      }
+      engines.delete(vehicleId);
+      res.json({ deleted: true });
+    }),
+  );
+
+  app.get(
+    '/api/vehicles/:vehicleId/dashboard',
+    requireAuth,
+    asyncRoute(async (req: AuthedRequest, res) => {
+      const caller = req.caller!;
+      const vehicleId = String(req.params.vehicleId);
+      if (caller.deviceRole === 'spare_cockpit' && caller.vehicleId && caller.vehicleId !== vehicleId) {
+        res.status(403).json({ error: 'SPARE_COCKPIT_VEHICLE_MISMATCH' });
+        return;
+      }
+      const vehicle = await deps.dataStore.getVehicle(vehicleId);
+      if (!vehicle || vehicle.ownerId !== caller.uid) {
+        res.status(404).json({ error: 'VEHICLE_NOT_FOUND' });
+        return;
+      }
+      const nowMs = nowFn();
+      const entitlement = await membership.evaluateEntitlement(caller.uid, nowMs);
+      const eng = getOrHydrateEngine(vehicle);
+      res.json({
+        vehicle: {
+          ...vehicle,
+          telemetryStreamEnabled: entitlement.telemetryStreamEnabled,
+        },
+        timeline24h: eng.analytics.get24hTimeline(nowMs),
+        navSnapshot: eng.navSm.getSnapshot(),
+        powerState: eng.powerEval.getState(),
+        entitlement,
+      });
+    }),
+  );
+
+  app.post(
+    '/api/telemetry/ingest',
+    requireAuth,
+    asyncRoute(async (req: AuthedRequest, res) => {
+      const caller = req.caller!;
+      const vehicleId = String(req.body?.vehicleId || '');
+      if (caller.deviceRole === 'spare_cockpit' && caller.vehicleId && caller.vehicleId !== vehicleId) {
+        res.status(403).json({ error: 'SPARE_COCKPIT_VEHICLE_MISMATCH' });
+        return;
+      }
+      const vehicle = await deps.dataStore.getVehicle(vehicleId);
+      if (!vehicle || vehicle.ownerId !== caller.uid) {
+        res.status(404).json({ error: 'VEHICLE_NOT_FOUND' });
+        return;
+      }
+      const incoming = (req.body?.tick as Partial<TelemetryTick> | undefined) ?? {};
+      const nowMs = nowFn();
+      const profile = await deps.dataStore.getOrCreateUserProfile(caller.uid, caller.email);
+      const baseTick = vehicle.latestTick ?? createInitialVehicleTick(vehicle, nowMs);
+      const mergedTick: TelemetryTick = {
+        ...baseTick,
+        ...incoming,
+        vehicleId: vehicle.vehicleId,
+        ownerId: vehicle.ownerId,
+        coordMode: vehicle.coordMode,
+        timestampMs:
+          typeof incoming.timestampMs === 'number' && Number.isFinite(incoming.timestampMs)
+            ? incoming.timestampMs
+            : nowMs,
+      };
+      const updatedVehicle = await ingestTickForVehicle(vehicle, mergedTick, profile.tariff);
+      res.json({ ok: true, vehicle: updatedVehicle });
+    }),
+  );
+
+  app.post(
+    '/api/vehicles/:vehicleId/command',
+    requireAuth,
+    requireCompanionOwner,
+    asyncRoute(async (req: AuthedRequest, res) => {
+      const caller = req.caller!;
+      const vehicleId = String(req.params.vehicleId);
+      const vehicle = await deps.dataStore.getVehicle(vehicleId);
+      if (!vehicle || vehicle.ownerId !== caller.uid) {
+        res.status(404).json({ error: 'VEHICLE_NOT_FOUND' });
+        return;
+      }
+      const nowMs = nowFn();
+      const profile = await deps.dataStore.getOrCreateUserProfile(caller.uid, caller.email);
+      const baseTick = vehicle.latestTick ?? createInitialVehicleTick(vehicle, nowMs);
+      const command = String(req.body?.command || '');
+      const payload = (req.body?.payload as Record<string, unknown> | undefined) ?? {};
+      const { nextTick, message } = applyRemoteVehicleCommand(baseTick, command, payload, nowMs);
+      const updatedVehicle = await ingestTickForVehicle(vehicle, nextTick, profile.tariff);
+      res.json({ ok: true, message, vehicle: updatedVehicle });
+    }),
+  );
+
+  app.get(
+    '/api/vehicles/:vehicleId/reports',
+    requireAuth,
+    asyncRoute(async (req: AuthedRequest, res) => {
+      const caller = req.caller!;
+      const vehicleId = String(req.params.vehicleId);
+      if (caller.deviceRole === 'spare_cockpit' && caller.vehicleId && caller.vehicleId !== vehicleId) {
+        res.status(403).json({ error: 'SPARE_COCKPIT_VEHICLE_MISMATCH' });
+        return;
+      }
+      const vehicle = await deps.dataStore.getVehicle(vehicleId);
+      if (!vehicle || vehicle.ownerId !== caller.uid) {
+        res.status(404).json({ error: 'VEHICLE_NOT_FOUND' });
+        return;
+      }
+      const [trips, chargingSessions, batterySnapshots, profile] = await Promise.all([
+        deps.dataStore.listTrips(vehicleId, caller.uid),
+        deps.dataStore.listChargingSessions(vehicleId, caller.uid),
+        deps.dataStore.listBatterySnapshots(vehicleId, caller.uid),
+        deps.dataStore.getOrCreateUserProfile(caller.uid, caller.email),
+      ]);
+      res.json({ trips, chargingSessions, batterySnapshots, tariff: profile.tariff });
+    }),
+  );
+
+  app.put(
+    '/api/settings/tariff',
+    requireAuth,
+    requireCompanionOwner,
+    asyncRoute(async (req: AuthedRequest, res) => {
+      const caller = req.caller!;
+      const incoming = req.body as Partial<TariffConfig>;
+      const current = (await deps.dataStore.getOrCreateUserProfile(caller.uid, caller.email)).tariff;
+
+      const peakPricePerKwh =
+        incoming.peakPricePerKwh === undefined
+          ? current.peakPricePerKwh
+          : Number(incoming.peakPricePerKwh);
+      const flatPricePerKwh =
+        incoming.flatPricePerKwh === undefined
+          ? current.flatPricePerKwh
+          : Number(incoming.flatPricePerKwh);
+      const valleyPricePerKwh =
+        incoming.valleyPricePerKwh === undefined
+          ? current.valleyPricePerKwh
+          : Number(incoming.valleyPricePerKwh);
+
+      for (const val of [peakPricePerKwh, flatPricePerKwh, valleyPricePerKwh]) {
+        if (!Number.isFinite(val) || val < 0 || val > 50) {
+          res.status(400).json({ error: 'INVALID_TARIFF_PRICE' });
+          return;
+        }
+      }
+
+      const nextTariff: TariffConfig = {
+        currency: incoming.currency || current.currency,
+        peakPricePerKwh,
+        flatPricePerKwh,
+        valleyPricePerKwh,
+        peakWindows: Array.isArray(incoming.peakWindows) ? incoming.peakWindows : current.peakWindows,
+        valleyWindows: Array.isArray(incoming.valleyWindows) ? incoming.valleyWindows : current.valleyWindows,
+      };
+      const updated = await deps.dataStore.updateUserTariff(caller.uid, nextTariff);
+      res.json({ tariff: updated.tariff });
+    }),
+  );
+
+  app.post(
+    '/api/pairing/create',
+    requireAuth,
+    requireCompanionOwner,
+    asyncRoute(async (req: AuthedRequest, res) => {
+      const caller = req.caller!;
+      const vehicleId = String(req.body?.vehicleId || '');
+      const vehicle = await deps.dataStore.getVehicle(vehicleId);
+      if (!vehicle || vehicle.ownerId !== caller.uid) {
+        res.status(404).json({ error: 'VEHICLE_NOT_FOUND' });
+        return;
+      }
+      const pairing = await membership.createPairingCode(caller.uid, vehicleId, nowFn());
+      res.json(pairing);
+    }),
+  );
+
+  app.post(
+    '/api/membership/checkout',
+    requireAuth,
+    requireCompanionOwner,
+    asyncRoute(async (req: AuthedRequest, res) => {
+      try {
+        const caller = req.caller!;
+        const planId = String(req.body?.planId || 'YEARLY') as Exclude<PlanId, 'TRIAL_15D'>;
+        const providerName = String(req.body?.provider || 'SANDBOX');
+        const receiptOrToken = String(req.body?.receiptOrToken || '');
+        const nowMs = nowFn();
+
+        let subscription;
+        if (providerName === 'APPLE_IAP') {
+          subscription = await membership.purchaseWithProvider(
+            caller.uid,
+            planId,
+            appleIap,
+            receiptOrToken,
+            nowMs,
+          );
+        } else if (providerName === 'WECHAT_PAY') {
+          subscription = await membership.purchaseWithProvider(
+            caller.uid,
+            planId,
+            wechatPay,
+            receiptOrToken,
+            nowMs,
+          );
+        } else {
+          subscription = await membership.purchaseWithSandbox(caller.uid, planId, nowMs);
+        }
+        const entitlement = await membership.evaluateEntitlement(caller.uid, nowMs);
+        res.json({ subscription, entitlement });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'CHECKOUT_FAILED' });
+      }
+    }),
+  );
+
+  app.post(
+    '/api/membership/admin-grant',
+    requireAuth,
+    requireCompanionOwner,
+    asyncRoute(async (req: AuthedRequest, res) => {
+      const caller = req.caller!;
+      const expected = (process.env.ADMIN_GRANT_KEY ?? '').trim();
+      if (!expected) {
+        res.status(503).json({ error: 'ADMIN_GRANT_NOT_CONFIGURED' });
+        return;
+      }
+      const provided = typeof req.body?.adminKey === 'string' ? req.body.adminKey : '';
+      if (!provided || !timingSafeKeyEquals(provided, expected)) {
+        res.status(403).json({ error: 'INVALID_ADMIN_GRANT_KEY' });
+        return;
+      }
+      const nowMs = nowFn();
+      const subscription = await membership.grantAdminLifetimeVip(caller.uid, nowMs);
       const entitlement = await membership.evaluateEntitlement(caller.uid, nowMs);
       res.json({ subscription, entitlement });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'CHECKOUT_FAILED' });
-    }
-  });
+    }),
+  );
 
-  app.post('/api/membership/admin-grant', requireAuth, async (req: AuthedRequest, res) => {
-    const caller = req.caller!;
-    const adminKey = process.env.ADMIN_GRANT_KEY;
-    if (adminKey && req.body?.adminKey !== adminKey) {
-      res.status(403).json({ error: 'INVALID_ADMIN_GRANT_KEY' });
-      return;
-    }
-    const nowMs = nowFn();
-    const subscription = await membership.grantAdminLifetimeVip(caller.uid, nowMs);
-    const entitlement = await membership.evaluateEntitlement(caller.uid, nowMs);
-    res.json({ subscription, entitlement });
-  });
-
-  app.post('/api/simulator/:vehicleId/scenario', requireAuth, async (req: AuthedRequest, res) => {
-    const caller = req.caller!;
-    const vehicleId = String(req.params.vehicleId);
-    let vehicle = await deps.dataStore.getVehicle(vehicleId);
-    if (!vehicle || vehicle.ownerId !== caller.uid) {
-      res.status(404).json({ error: 'VEHICLE_NOT_FOUND' });
-      return;
-    }
-    const scenario = String(req.body?.scenario || 'start_nav_a') as SimulatorScenario;
-    const nowMs = nowFn();
-    const profile = await deps.dataStore.getOrCreateUserProfile(caller.uid, caller.email);
-    const baseTick = vehicle.latestTick ?? createInitialVehicleTick(vehicle, nowMs);
-    const ticks = simulator.buildScenarioTicks(baseTick, scenario, vehicle.coordMode, nowMs);
-    for (const tick of ticks) {
-      vehicle = await ingestTickForVehicle(vehicle, tick, profile.tariff);
-    }
-    const eng = getEngine(vehicleId);
-    res.json({
-      scenario,
-      vehicle,
-      navSnapshot: eng.navSm.getSnapshot(),
-      powerState: eng.powerEval.getState(),
-    });
-  });
+  app.post(
+    '/api/simulator/:vehicleId/scenario',
+    requireAuth,
+    asyncRoute(async (req: AuthedRequest, res) => {
+      const caller = req.caller!;
+      const vehicleId = String(req.params.vehicleId);
+      let vehicle = await deps.dataStore.getVehicle(vehicleId);
+      if (!vehicle || vehicle.ownerId !== caller.uid) {
+        res.status(404).json({ error: 'VEHICLE_NOT_FOUND' });
+        return;
+      }
+      const scenario = String(req.body?.scenario || 'start_nav_a') as SimulatorScenario;
+      const nowMs = nowFn();
+      const profile = await deps.dataStore.getOrCreateUserProfile(caller.uid, caller.email);
+      const baseTick = vehicle.latestTick ?? createInitialVehicleTick(vehicle, nowMs);
+      const ticks = simulator.buildScenarioTicks(baseTick, scenario, vehicle.coordMode, nowMs);
+      for (const tick of ticks) {
+        vehicle = await ingestTickForVehicle(vehicle, tick, profile.tariff);
+      }
+      const eng = getOrHydrateEngine(vehicle);
+      res.json({
+        scenario,
+        vehicle,
+        navSnapshot: eng.navSm.getSnapshot(),
+        powerState: eng.powerEval.getState(),
+      });
+    }),
+  );
 
   // Serve built Vite client assets when present
   const clientDistDir = path.resolve(process.cwd(), 'dist', 'client');
@@ -503,6 +847,13 @@ export function createServerApp(deps: AppDependencies): {
       res.sendFile(path.join(clientDistDir, 'index.html'));
     });
   }
+
+  // Final Express error middleware to handle forwarded async rejections cleanly
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('[server-error]', err);
+    if (res.headersSent) return;
+    res.status(500).json({ error: 'INTERNAL_SERVER_ERROR' });
+  });
 
   return { app, httpServer, wsHub };
 }

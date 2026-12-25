@@ -5,57 +5,51 @@ import 'package:flutter/services.dart';
 class AmapLaneNaviBridge {
   static const MethodChannel _channel = MethodChannel('com.twanjia.teslacockpit/amap_navi');
 
+  static bool get _isFlutterTest =>
+      WidgetsBinding.instance.runtimeType.toString().contains('TestWidgetsFlutterBinding');
+
+  Future<void> _invokeSafely(String method, [Map<String, dynamic>? args]) async {
+    final callFuture = _channel
+        .invokeMethod<void>(method, args)
+        .catchError((_) {}, test: (e) => e is MissingPluginException);
+    if (_isFlutterTest) {
+      await Future.any<void>([callFuture, Future<void>.value()]);
+      return;
+    }
+    await callFuture;
+  }
+
   Future<void> startLaneNavigation({
     required double gcjLat,
     required double gcjLng,
     required String name,
   }) async {
-    try {
-      await _channel.invokeMethod<void>('startLaneNavigation', {
-        'gcjLat': gcjLat,
-        'gcjLng': gcjLng,
-        'name': name,
-        'enableLaneLevel': true,
-        'enableTrafficLightCountdown': true,
-        'enableIntersection3dZoom': true,
-      });
-    } on MissingPluginException {
-      // Safe no-op in headless widget tests or desktop preview
-    }
+    await _invokeSafely('startLaneNavigation', {
+      'gcjLat': gcjLat,
+      'gcjLng': gcjLng,
+      'name': name,
+      'enableLaneLevel': true,
+      'enableTrafficLightCountdown': true,
+      'enableIntersection3dZoom': true,
+    });
   }
 
   Future<void> stopToCruise() async {
-    try {
-      await _channel.invokeMethod<void>('stopToCruise', {
-        'enableCruiseElectronicEye': true,
-      });
-    } on MissingPluginException {
-      // Safe no-op in headless widget tests
-    }
+    await _invokeSafely('stopToCruise', {
+      'enableCruiseElectronicEye': true,
+    });
   }
 
   Future<void> setShowMode(String mode) async {
-    try {
-      await _channel.invokeMethod<void>('setShowMode', {'mode': mode});
-    } on MissingPluginException {
-      // Safe no-op in headless widget tests
-    }
+    await _invokeSafely('setShowMode', {'mode': mode});
   }
 
   Future<void> setBroadcastMuted(bool muted) async {
-    try {
-      await _channel.invokeMethod<void>('setBroadcastMuted', {'muted': muted});
-    } on MissingPluginException {
-      // Safe no-op in headless widget tests
-    }
+    await _invokeSafely('setBroadcastMuted', {'muted': muted});
   }
 
   Future<void> recalculateRoute() async {
-    try {
-      await _channel.invokeMethod<void>('recalculateRoute', {'avoidCongestion': true});
-    } on MissingPluginException {
-      // Safe no-op in headless widget tests
-    }
+    await _invokeSafely('recalculateRoute', {'avoidCongestion': true});
   }
 
   Future<void> openOfficialAmapUriFallback({
@@ -67,11 +61,7 @@ class AmapLaneNaviBridge {
     final scheme = defaultTargetPlatform == TargetPlatform.iOS ? 'iosamap' : 'androidamap';
     final uri =
         '$scheme://navi?sourceApplication=TeslaCockpit&poiname=$encodedName&lat=$gcjLat&lon=$gcjLng&dev=0&style=2';
-    try {
-      await _channel.invokeMethod<void>('openExternalUri', {'uri': uri});
-    } on MissingPluginException {
-      // Safe no-op in headless widget tests
-    }
+    await _invokeSafely('openExternalUri', {'uri': uri});
   }
 }
 

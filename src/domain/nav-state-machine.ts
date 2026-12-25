@@ -131,6 +131,18 @@ export class NavigationSyncStateMachine {
     return null;
   }
 
+  public seedActiveDestination(dest: ActiveNavDestination | null): void {
+    if (dest) {
+      this.mode = 'NAVIGATING';
+      this.active = { ...dest };
+      this.pendingStopSinceMs = null;
+    } else {
+      this.mode = 'IDLE_CRUISE';
+      this.active = null;
+      this.pendingStopSinceMs = null;
+    }
+  }
+
   public getSnapshot(): { mode: 'IDLE_CRUISE' | 'NAVIGATING'; active: ActiveNavDestination | null } {
     return {
       mode: this.mode,

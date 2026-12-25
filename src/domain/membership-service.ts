@@ -48,6 +48,11 @@ export interface MembershipStore {
   listOrders(uid: string): Promise<OrderRecord[]>;
   savePairingCode(record: DevicePairingRecord): Promise<void>;
   getPairingCode(code: string): Promise<DevicePairingRecord | null>;
+  claimPairingCodeAtomic?(
+    code: string,
+    deviceId: string,
+    nowMs: number,
+  ): Promise<{ ownerId: string; vehicleId: string }>;
   setVehicleTelemetryStreamEnabled(uid: string, enabled: boolean): Promise<void>;
 }
 
@@ -282,8 +287,9 @@ export class MembershipService {
 
     await this.store.saveSubscription(updated);
     await this.store.setVehicleTelemetryStreamEnabled(uid, true);
+    const revOrd = String(Math.max(0, 9_999_999_999_999 - Math.trunc(nowMs))).padStart(13, '0');
     await this.store.saveOrder({
-      orderId: `ord_${crypto.randomUUID().slice(0, 10)}`,
+      orderId: `ord_${revOrd}_${crypto.randomUUID().slice(0, 6)}`,
       ownerId: uid,
       planId,
       provider: provider.providerId,
@@ -318,8 +324,9 @@ export class MembershipService {
     };
     await this.store.saveSubscription(updated);
     await this.store.setVehicleTelemetryStreamEnabled(uid, true);
+    const revOrd = String(Math.max(0, 9_999_999_999_999 - Math.trunc(nowMs))).padStart(13, '0');
     await this.store.saveOrder({
-      orderId: `ord_adm_${crypto.randomUUID().slice(0, 8)}`,
+      orderId: `ord_${revOrd}_${crypto.randomUUID().slice(0, 6)}`,
       ownerId: uid,
       planId: 'LIFETIME',
       provider: 'ADMIN_GRANT',
@@ -369,6 +376,9 @@ export class MembershipService {
     nowMs: number,
   ): Promise<{ ownerId: string; vehicleId: string }> {
     const clean = code.trim();
+    if (this.store.claimPairingCodeAtomic) {
+      return this.store.claimPairingCodeAtomic(clean, deviceId, nowMs);
+    }
     const rec = await this.store.getPairingCode(clean);
     if (!rec) {
       throw new Error('PAIRING_CODE_NOT_FOUND');

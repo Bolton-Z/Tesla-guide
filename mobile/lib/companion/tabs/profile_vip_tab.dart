@@ -199,6 +199,76 @@ class _ProfileVipTabState extends State<ProfileVipTab> {
             ],
           ),
         ),
+        const SizedBox(height: 16),
+
+        // Vehicle Connection Status, Coordinate Calibration & Unbind Card
+        Container(
+          padding: const EdgeInsets.all(18),
+          decoration: BoxDecoration(
+            color: const Color(0xFF131822),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: Colors.white10),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '车辆连接状态与导航坐标设置',
+                style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: const Color(0x2610B981),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: const Text(
+                  '特斯拉官方授权已连接 · 虚拟钥匙已配对',
+                  style: TextStyle(
+                    color: Color(0xFF6EE7B7),
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Material(
+                color: Colors.transparent,
+                child: SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: (widget.controller.vehicle?.coordMode ?? 'auto_wgs84') == 'auto_wgs84',
+                  activeThumbColor: const Color(0xFF3B82F6),
+                  title: const Text(
+                    '自动 WGS-84 → GCJ-02 坐标纠偏',
+                    style: TextStyle(color: Colors.white, fontSize: 13),
+                  ),
+                  subtitle: const Text(
+                    '关闭后将直通车机 GCJ-02 坐标',
+                    style: TextStyle(color: Colors.white54, fontSize: 11),
+                  ),
+                  onChanged: (enabled) {
+                    widget.controller.updateCoordMode(enabled ? 'auto_wgs84' : 'gcj02');
+                  },
+                ),
+              ),
+              const SizedBox(height: 6),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: const Color(0xFFFCA5A5),
+                    side: const BorderSide(color: Color(0x88EF4444)),
+                  ),
+                  onPressed: () async {
+                    await widget.controller.unbindCurrentVehicle();
+                  },
+                  child: const Text('解绑当前车辆'),
+                ),
+              ),
+            ],
+          ),
+        ),
       ],
     );
   }

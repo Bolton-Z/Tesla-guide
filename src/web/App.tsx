@@ -204,56 +204,82 @@ export function App(): React.ReactElement {
 
   const currentVehicle = vehicles[0] ?? null;
 
-  // Live WebSocket connection for real-time navigation & power state sync
+  // Live WebSocket connection for real-time navigation & power state sync (with exponential backoff reconnect)
   useEffect(() => {
     if (!user || !currentVehicle) return;
     let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let attempt = 0;
     let cancelled = false;
 
-    (async () => {
-      const token = await user.getIdToken();
+    const scheduleReconnect = () => {
       if (cancelled) return;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const role = mode === 'cockpit' ? 'spare_cockpit' : 'companion_main';
-      ws = new WebSocket(
-        `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}&vehicleId=${encodeURIComponent(currentVehicle.vehicleId)}&role=${role}`,
-      );
-      ws.onmessage = (evt) => {
-        const frame = JSON.parse(evt.data) as WsServerFrame;
-        if (frame.type === 'SNAPSHOT') {
-          setActiveDest(frame.activeDestination);
-          setPowerState(frame.powerState);
-          setCockpitLockedReason(
-            !frame.entitlement.cockpitNavAllowed
-              ? '15 天免费试用或 VIP 会员已到期，车载全屏同步导航已锁定'
-              : null,
-          );
-        } else if (frame.type === 'NAV_START') {
-          setCockpitLockedReason(null);
-          setActiveDest(frame.event.destination);
-          showToast(`已自动开启车机同步导航：${frame.event.destination?.name ?? ''}`);
-        } else if (frame.type === 'NAV_REROUTE') {
-          setCockpitLockedReason(null);
-          setActiveDest(frame.event.destination);
-          showToast(`已同步车机新目的地：${frame.event.destination?.name ?? ''}`);
-        } else if (frame.type === 'NAV_STOP') {
-          setActiveDest(null);
-          showToast('车机已结束导航，已切回电子眼巡航模式');
-        } else if (frame.type === 'SLEEP_COCKPIT') {
-          setPowerState('SLEEPING');
-        } else if (frame.type === 'WAKE_COCKPIT') {
-          setPowerState('AWAKE');
-          showToast('检测到车门解锁唤醒 · 已自动连接车机');
-        } else if (frame.type === 'ENTITLEMENT_LOCKED') {
-          setCockpitLockedReason(frame.reason);
-        } else if (frame.type === 'VEHICLE_STATE') {
-          setTimeline24h(frame.timeline24h);
-        }
-      };
-    })();
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      const delayMs = Math.min(16_000, 1000 * 2 ** attempt);
+      attempt = Math.min(attempt + 1, 5);
+      reconnectTimer = window.setTimeout(() => {
+        void connect();
+      }, delayMs);
+    };
+
+    const connect = async () => {
+      try {
+        const token = await user.getIdToken();
+        if (cancelled) return;
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const role = mode === 'cockpit' ? 'spare_cockpit' : 'companion_main';
+        ws = new WebSocket(
+          `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}&vehicleId=${encodeURIComponent(currentVehicle.vehicleId)}&role=${role}`,
+        );
+        ws.onopen = () => {
+          attempt = 0;
+        };
+        ws.onmessage = (evt) => {
+          const frame = JSON.parse(evt.data) as WsServerFrame;
+          if (frame.type === 'SNAPSHOT') {
+            setActiveDest(frame.activeDestination);
+            setPowerState(frame.powerState);
+            setCockpitLockedReason(
+              !frame.entitlement.cockpitNavAllowed
+                ? '15 天免费试用或 VIP 会员已到期，车载全屏同步导航已锁定'
+                : null,
+            );
+          } else if (frame.type === 'NAV_START') {
+            setCockpitLockedReason(null);
+            setActiveDest(frame.event.destination);
+            showToast(`已自动开启车机同步导航：${frame.event.destination?.name ?? ''}`);
+          } else if (frame.type === 'NAV_REROUTE') {
+            setCockpitLockedReason(null);
+            setActiveDest(frame.event.destination);
+            showToast(`已同步车机新目的地：${frame.event.destination?.name ?? ''}`);
+          } else if (frame.type === 'NAV_STOP') {
+            setActiveDest(null);
+            showToast('车机已结束导航，已切回电子眼巡航模式');
+          } else if (frame.type === 'SLEEP_COCKPIT') {
+            setPowerState('SLEEPING');
+          } else if (frame.type === 'WAKE_COCKPIT') {
+            setPowerState('AWAKE');
+            showToast('检测到车门解锁唤醒 · 已自动连接车机');
+          } else if (frame.type === 'ENTITLEMENT_LOCKED') {
+            setCockpitLockedReason(frame.reason);
+          } else if (frame.type === 'VEHICLE_STATE') {
+            setTimeline24h(frame.timeline24h);
+          }
+        };
+        ws.onclose = scheduleReconnect;
+        ws.onerror = () => {
+          ws?.close();
+        };
+      } catch {
+        scheduleReconnect();
+      }
+    };
+
+    void connect();
 
     return () => {
       cancelled = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       ws?.close();
     };
   }, [user, currentVehicle?.vehicleId, mode]);
@@ -368,6 +394,33 @@ export function App(): React.ReactElement {
     }
   }
 
+  async function handleUpdateCoordMode(coordMode: 'auto_wgs84' | 'gcj02'): Promise<void> {
+    if (!currentVehicle) return;
+    const res = await authedFetch(`/api/vehicles/${currentVehicle.vehicleId}/settings`, {
+      method: 'PUT',
+      body: JSON.stringify({ coordMode }),
+    });
+    if (res && res.ok) {
+      const data = (await res.json()) as { vehicle: VehicleRecord };
+      setVehicles((prev) =>
+        prev.map((v) => (v.vehicleId === data.vehicle.vehicleId ? data.vehicle : v)),
+      );
+      showToast(coordMode === 'auto_wgs84' ? '已切换为自动 WGS-84 纠偏' : '已切换为直通 GCJ-02 坐标');
+    }
+  }
+
+  async function handleUnbindVehicle(): Promise<void> {
+    if (!currentVehicle) return;
+    const res = await authedFetch(`/api/vehicles/${currentVehicle.vehicleId}`, {
+      method: 'DELETE',
+    });
+    if (res && res.ok) {
+      setActiveDest(null);
+      setVehicles((prev) => prev.filter((v) => v.vehicleId !== currentVehicle.vehicleId));
+      showToast('已解绑当前车辆');
+    }
+  }
+
   function triggerVoiceCommand(cmd: 'overview' | 'follow' | 'mute' | 'unmute' | 'refresh'): void {
     if (overviewTimerRef.current) {
       window.clearTimeout(overviewTimerRef.current);
@@ -408,8 +461,12 @@ export function App(): React.ReactElement {
   if (mode === 'cockpit') {
     if (powerState === 'SLEEPING') {
       return (
-        <div className="oled-blackout">
-          <div style={{ fontSize: 14 }}>车辆已落锁离座满 10 秒 · 车载备用机超低功耗纯黑休眠中</div>
+        <div
+          className="oled-blackout"
+          onDoubleClick={() => setPowerState('AWAKE')}
+          title="双击屏幕紧急唤醒"
+        >
+          <div style={{ fontSize: 14 }}>车辆已落锁离座满 10 秒 · 车载备用机超低功耗纯黑休眠中（双击屏幕可紧急唤醒）</div>
           <div style={{ display: 'flex', gap: 12 }}>
             <button className="btn btn-primary" onClick={() => handleScenario('door_unlock')}>
               模拟拉开车门自动亮屏唤醒
@@ -882,6 +939,39 @@ export function App(): React.ReactElement {
               </div>
             )}
           </section>
+
+          {currentVehicle && (
+            <section className="card" style={{ gridColumn: '1 / -1' }}>
+              <div className="card-header">
+                <span className="card-title">当前绑定车辆与坐标校准</span>
+                <span className="badge">特斯拉官方授权已生效 · 虚拟钥匙已配对</span>
+              </div>
+              <p className="brand-sub" style={{ marginBottom: 14 }}>
+                当前车辆：{currentVehicle.displayName}（{currentVehicle.vin}）· 中国大陆自动执行 WGS-84 → GCJ-02 纠偏，港澳台与海外保持原始坐标。
+              </p>
+              <div className="input-row">
+                <button
+                  className={`btn ${currentVehicle.coordMode === 'auto_wgs84' ? 'btn-primary' : ''}`}
+                  onClick={() => handleUpdateCoordMode('auto_wgs84')}
+                >
+                  自动 WGS-84 纠偏
+                </button>
+                <button
+                  className={`btn ${currentVehicle.coordMode === 'gcj02' ? 'btn-primary' : ''}`}
+                  onClick={() => handleUpdateCoordMode('gcj02')}
+                >
+                  直通 GCJ-02 坐标
+                </button>
+                <button
+                  className="btn"
+                  style={{ borderColor: 'rgba(239,68,68,0.5)', color: '#fca5a5' }}
+                  onClick={handleUnbindVehicle}
+                >
+                  解绑当前车辆
+                </button>
+              </div>
+            </section>
+          )}
         </div>
       )}
 

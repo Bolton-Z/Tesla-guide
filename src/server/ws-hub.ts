@@ -26,6 +26,9 @@ export class CockpitWsHub {
     this.wss = new WebSocketServer({ noServer: true });
 
     httpServer.on('upgrade', async (req, socket, head) => {
+      socket.on('error', () => {
+        socket.destroy();
+      });
       try {
         const url = new URL(req.url || '/', 'http://localhost');
         if (url.pathname !== '/ws') {
@@ -35,7 +38,7 @@ export class CockpitWsHub {
         const token = url.searchParams.get('token') || '';
         const vehicleId = url.searchParams.get('vehicleId') || '';
         const roleParam = url.searchParams.get('role');
-        const role: DeviceRole = roleParam === 'spare_cockpit' ? 'spare_cockpit' : 'companion_main';
+        let role: DeviceRole = roleParam === 'spare_cockpit' ? 'spare_cockpit' : 'companion_main';
 
         if (!token || !vehicleId) {
           socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
@@ -44,6 +47,14 @@ export class CockpitWsHub {
         }
 
         const caller = await this.handlers.verifyToken(token);
+        if (caller.deviceRole === 'spare_cockpit') {
+          role = 'spare_cockpit';
+          if (caller.vehicleId && caller.vehicleId !== vehicleId) {
+            socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+        }
         const initialFrames = await this.handlers.buildInitialSnapshot(caller.uid, vehicleId, role);
 
         this.wss.handleUpgrade(req, socket, head, (ws) => {
@@ -58,6 +69,10 @@ export class CockpitWsHub {
 
           ws.on('pong', () => {
             client.isAlive = true;
+          });
+
+          ws.on('error', () => {
+            this.clients.delete(client);
           });
 
           ws.on('close', () => {
@@ -107,12 +122,7 @@ export class CockpitWsHub {
     for (const client of this.clients) {
       if (client.vehicleId !== vehicleId) continue;
 
-      if (
-        isNavFrame &&
-        client.role === 'spare_cockpit' &&
-        options?.entitlement &&
-        !options.entitlement.cockpitNavAllowed
-      ) {
+      if (isNavFrame && options?.entitlement && !options.entitlement.cockpitNavAllowed) {
         this.safeSend(client.ws, {
           type: 'ENTITLEMENT_LOCKED',
           reason: '15 天免费试用或 VIP 会员已到期，车载同步导航已锁定，请在随身主力机续费后立即恢复。',
@@ -128,6 +138,10 @@ export class CockpitWsHub {
 
   public close(): void {
     clearInterval(this.heartbeatTimer);
+    for (const client of this.clients) {
+      client.ws.terminate();
+    }
+    this.clients.clear();
     this.wss.close();
   }
 }

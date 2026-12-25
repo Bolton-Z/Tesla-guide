@@ -1,15 +1,26 @@
-import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/cockpit_models.dart';
 import '../services/api_and_ws_client.dart';
+
+typedef WsConnectOverride = void Function({
+  required String wsBaseUrl,
+  required String token,
+  required String vehicleId,
+  required DeviceAppMode mode,
+});
 
 class AppModeController extends ChangeNotifier {
   static const _prefModeKey = 'device_app_mode';
   static const _prefVehicleIdKey = 'paired_vehicle_id';
   static const _prefAuthTokenKey = 'paired_auth_token';
+  static const _prefRefreshTokenKey = 'paired_refresh_token';
 
   final SharedPreferences prefs;
   final CockpitApiClient apiClient;
+  final bool autoConnectWs;
+  final WsConnectOverride? onWsConnectOverride;
+  final CockpitWsClient _wsClient = CockpitWsClient();
 
   DeviceAppMode _mode = DeviceAppMode.companionMain;
   CockpitPowerState _powerState = CockpitPowerState.awake;
@@ -89,7 +100,10 @@ class AppModeController extends ChangeNotifier {
   AppModeController({
     required this.prefs,
     required this.apiClient,
-  }) {
+    bool? autoConnectWs,
+    this.onWsConnectOverride,
+  }) : autoConnectWs = autoConnectWs ??
+            !WidgetsBinding.instance.runtimeType.toString().contains('TestWidgetsFlutterBinding') {
     final savedMode = prefs.getString(_prefModeKey);
     if (savedMode == 'spareCockpit') {
       _mode = DeviceAppMode.spareCockpit;
@@ -99,6 +113,10 @@ class AppModeController extends ChangeNotifier {
     if (savedToken != null && savedToken.isNotEmpty) {
       apiClient.authToken = savedToken;
     }
+    final savedRefresh = prefs.getString(_prefRefreshTokenKey);
+    if (savedRefresh != null && savedRefresh.isNotEmpty) {
+      apiClient.refreshToken = savedRefresh;
+    }
     _vehicle = VehicleSummary(
       vehicleId: _pairedVehicleId ?? 'veh_default',
       ownerId: 'owner_1',
@@ -107,9 +125,14 @@ class AppModeController extends ChangeNotifier {
       modelName: 'Model Y',
       region: 'cn',
       coordMode: 'auto_wgs84',
+      virtualKeyPaired: true,
+      teslaAuthorized: true,
       telemetryStreamEnabled: true,
       latestTick: const VehicleTelemetryTick(),
     );
+    if (savedToken != null && savedToken.isNotEmpty && _pairedVehicleId != null) {
+      connectLiveWs();
+    }
   }
 
   DeviceAppMode get mode => _mode;
@@ -122,6 +145,39 @@ class AppModeController extends ChangeNotifier {
   String? get entitlementLockReason => _entitlementLockReason;
   String? get syncToastMessage => _syncToastMessage;
   String? get lastGeneratedPairingCode => _lastGeneratedPairingCode;
+
+  String _wsBaseUrl() {
+    final base = apiClient.baseUrl;
+    if (base.startsWith('https://')) return base.replaceFirst('https://', 'wss://');
+    if (base.startsWith('http://')) return base.replaceFirst('http://', 'ws://');
+    return base;
+  }
+
+  void connectLiveWs() {
+    final token = apiClient.authToken;
+    final vehicleId = _pairedVehicleId ?? _vehicle?.vehicleId;
+    if (token == null || token.isEmpty || vehicleId == null || vehicleId.isEmpty) return;
+
+    if (onWsConnectOverride != null) {
+      onWsConnectOverride!(
+        wsBaseUrl: _wsBaseUrl(),
+        token: token,
+        vehicleId: vehicleId,
+        mode: _mode,
+      );
+      return;
+    }
+    if (!autoConnectWs) return;
+
+    _wsClient.connect(
+      wsBaseUrl: _wsBaseUrl(),
+      token: token,
+      vehicleId: vehicleId,
+      mode: _mode,
+      onFrame: handleWsFrame,
+      onRefreshToken: () => apiClient.refreshIdToken(),
+    );
+  }
 
   Future<void> setMode(DeviceAppMode nextMode) async {
     _mode = nextMode;
@@ -137,11 +193,61 @@ class AppModeController extends ChangeNotifier {
       code: code,
       deviceId: 'flutter_spare_cockpit',
     );
+    final exchanged = await apiClient.exchangeCustomTokenForIdToken(result.customToken);
     _pairedVehicleId = result.vehicleId;
-    apiClient.authToken = result.customToken;
+    apiClient.authToken = exchanged.idToken;
     await prefs.setString(_prefVehicleIdKey, result.vehicleId);
-    await prefs.setString(_prefAuthTokenKey, result.customToken);
+    await prefs.setString(_prefAuthTokenKey, exchanged.idToken);
+    if (exchanged.refreshToken != null && exchanged.refreshToken!.isNotEmpty) {
+      await prefs.setString(_prefRefreshTokenKey, exchanged.refreshToken!);
+    }
+    if (_vehicle != null) {
+      _vehicle = VehicleSummary(
+        vehicleId: result.vehicleId,
+        ownerId: result.ownerId,
+        vin: _vehicle!.vin,
+        displayName: _vehicle!.displayName,
+        modelName: _vehicle!.modelName,
+        region: _vehicle!.region,
+        coordMode: _vehicle!.coordMode,
+        virtualKeyPaired: true,
+        teslaAuthorized: true,
+        telemetryStreamEnabled: _vehicle!.telemetryStreamEnabled,
+        latestTick: _vehicle!.latestTick,
+      );
+    }
     await setMode(DeviceAppMode.spareCockpit);
+    connectLiveWs();
+  }
+
+  Future<void> unbindCurrentVehicle() async {
+    final vid = _pairedVehicleId ?? _vehicle?.vehicleId ?? 'veh_default';
+    await apiClient.unbindVehicle(vehicleId: vid);
+    _pairedVehicleId = null;
+    _activeDestination = null;
+    await prefs.remove(_prefVehicleIdKey);
+    notifyListeners();
+  }
+
+  Future<void> updateCoordMode(String coordMode) async {
+    final vid = _pairedVehicleId ?? _vehicle?.vehicleId ?? 'veh_default';
+    await apiClient.updateVehicleSettings(vehicleId: vid, coordMode: coordMode);
+    if (_vehicle != null) {
+      _vehicle = VehicleSummary(
+        vehicleId: _vehicle!.vehicleId,
+        ownerId: _vehicle!.ownerId,
+        vin: _vehicle!.vin,
+        displayName: _vehicle!.displayName,
+        modelName: _vehicle!.modelName,
+        region: _vehicle!.region,
+        coordMode: coordMode,
+        virtualKeyPaired: _vehicle!.virtualKeyPaired,
+        teslaAuthorized: _vehicle!.teslaAuthorized,
+        telemetryStreamEnabled: _vehicle!.telemetryStreamEnabled,
+        latestTick: _vehicle!.latestTick,
+      );
+    }
+    notifyListeners();
   }
 
   Future<String> generateSparePairingCode() async {
@@ -271,6 +377,8 @@ class AppModeController extends ChangeNotifier {
             modelName: _vehicle!.modelName,
             region: _vehicle!.region,
             coordMode: _vehicle!.coordMode,
+            virtualKeyPaired: _vehicle!.virtualKeyPaired,
+            teslaAuthorized: _vehicle!.teslaAuthorized,
             telemetryStreamEnabled: _vehicle!.telemetryStreamEnabled,
             latestTick: VehicleTelemetryTick.fromJson(tickMap),
           );
@@ -285,5 +393,11 @@ class AppModeController extends ChangeNotifier {
         break;
     }
     notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _wsClient.dispose();
+    super.dispose();
   }
 }

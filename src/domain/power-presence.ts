@@ -123,6 +123,27 @@ export class PresencePowerEvaluator {
     return null;
   }
 
+  public seedFromTick(
+    tick: {
+      gear: ShiftGear | null;
+      locked: boolean;
+      doorOpen: boolean;
+      driverSeatOccupied: boolean;
+      bleConnected?: boolean;
+      usbCharging?: boolean;
+    } | null,
+  ): void {
+    if (!tick || this.initialized) return;
+    this.prevBleConnected = Boolean(tick.bleConnected);
+    this.prevUsbCharging = Boolean(tick.usbCharging);
+    this.initialized = true;
+    const isParkedOrNull = tick.gear === 'P' || tick.gear === null;
+    this.state =
+      isParkedOrNull && tick.locked && !tick.doorOpen && !tick.driverSeatOccupied
+        ? 'SLEEPING'
+        : 'AWAKE';
+  }
+
   public getState(): 'AWAKE' | 'SLEEPING' {
     return this.state;
   }

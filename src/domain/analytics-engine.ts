@@ -56,6 +56,11 @@ export function calculateTariffCost(
   };
 }
 
+export function reverseTimestampId(prefix: string, timestampMs: number): string {
+  const rev = String(Math.max(0, 9_999_999_999_999 - Math.trunc(timestampMs))).padStart(13, '0');
+  return `${prefix}_${rev}_${crypto.randomUUID().slice(0, 6)}`;
+}
+
 export function computeBatteryHealthSnapshot(input: {
   ownerId: string;
   vehicleId: string;
@@ -75,7 +80,7 @@ export function computeBatteryHealthSnapshot(input: {
   const equivalentCycles = Number((totalCharged / safeOriginal).toFixed(1));
 
   return {
-    snapshotId: `soh_${input.vehicleId}_${input.recordedAt}`,
+    snapshotId: reverseTimestampId('soh', input.recordedAt),
     ownerId: input.ownerId,
     vehicleId: input.vehicleId,
     recordedAt: input.recordedAt,
@@ -140,6 +145,7 @@ export class TelemetrySessionAggregator {
   public processTick(
     tick: TelemetryTick,
     tariff: TariffConfig,
+    utcOffsetMinutes: number = 480,
   ): {
     completedTrip?: TripRecord;
     completedCharge?: ChargingSessionRecord;
@@ -152,7 +158,10 @@ export class TelemetrySessionAggregator {
       batterySnapshot?: BatteryHealthSnapshot;
     } = {};
 
-    const isDriving = tick.gear === 'D' || tick.gear === 'R';
+    const isDriving =
+      tick.gear === 'D' ||
+      tick.gear === 'R' ||
+      (this.driveBuf !== null && (tick.gear === null || tick.gear === 'N') && tick.speedKmh > 1);
     if (isDriving) {
       if (!this.driveBuf) {
         this.driveBuf = {
@@ -176,63 +185,82 @@ export class TelemetrySessionAggregator {
           this.driveBuf.regenEnergyKwh += (tick.regenPowerKw ?? 0) * dtHours;
         }
         this.driveBuf.maxSpeedKmh = Math.max(this.driveBuf.maxSpeedKmh, tick.speedKmh);
-        this.driveBuf.routePoints.push({
-          lat: tick.lat,
-          lng: tick.lng,
-          speedKmh: tick.speedKmh,
-          powerKw: -(tick.regenPowerKw ?? 0),
-          t: tick.timestampMs,
-        });
+        const lastPt = this.driveBuf.routePoints[this.driveBuf.routePoints.length - 1];
+        const shouldAppend =
+          !lastPt ||
+          tick.timestampMs - lastPt.t >= 3000 ||
+          haversineMeters({ lat: lastPt.lat, lng: lastPt.lng }, { lat: tick.lat, lng: tick.lng }) >= 25;
+        if (shouldAppend) {
+          this.driveBuf.routePoints.push({
+            lat: tick.lat,
+            lng: tick.lng,
+            speedKmh: tick.speedKmh,
+            powerKw: -(tick.regenPowerKw ?? 0),
+            t: tick.timestampMs,
+          });
+          if (this.driveBuf.routePoints.length >= 1400) {
+            this.driveBuf.routePoints = this.driveBuf.routePoints.filter(
+              (_pt, idx) => idx === 0 || idx % 2 === 0,
+            );
+          }
+        }
         this.driveBuf.lastTick = tick;
       }
     } else if (this.driveBuf) {
-      // Finalize driving session on shift to P / null
+      // Finalize driving session on shift to P / stopped null
       const start = this.driveBuf.startTick;
       const odoDiff = tick.odometerKm - start.odometerKm;
       const geoDiffKm =
         haversineMeters({ lat: start.lat, lng: start.lng }, { lat: tick.lat, lng: tick.lng }) / 1000;
-      const distanceKm = Number(Math.max(odoDiff, geoDiffKm, 0.1).toFixed(2));
-      const durationSec = Math.max(1, Math.round((tick.timestampMs - start.timestampMs) / 1000));
-      const netEnergyUsed = Math.max(0.05, start.energyRemainingKwh - tick.energyRemainingKwh);
-      const regenKwh = Number(this.driveBuf.regenEnergyKwh.toFixed(3));
-      const grossEnergy = netEnergyUsed + regenKwh;
-      const regenRatioPercent = Number(
-        (grossEnergy > 0 ? (regenKwh / grossEnergy) * 100 : 0).toFixed(1),
-      );
-      const efficiencyWhPerKm = Math.round((netEnergyUsed * 1000) / distanceKm);
+      const rawDistKm = Math.max(odoDiff, geoDiffKm);
+      const rawDurationSec = (tick.timestampMs - start.timestampMs) / 1000;
 
-      this.driveBuf.routePoints.push({
-        lat: tick.lat,
-        lng: tick.lng,
-        speedKmh: tick.speedKmh,
-        powerKw: 0,
-        t: tick.timestampMs,
-      });
+      if (rawDistKm < 0.05 && rawDurationSec < 30) {
+        this.driveBuf = null;
+      } else {
+        const distanceKm = Number(Math.max(rawDistKm, 0.1).toFixed(2));
+        const durationSec = Math.max(1, Math.round(rawDurationSec));
+        const netEnergyUsed = Math.max(0.05, start.energyRemainingKwh - tick.energyRemainingKwh);
+        const regenKwh = Number(this.driveBuf.regenEnergyKwh.toFixed(3));
+        const grossEnergy = netEnergyUsed + regenKwh;
+        const regenRatioPercent = Number(
+          (grossEnergy > 0 ? (regenKwh / grossEnergy) * 100 : 0).toFixed(1),
+        );
+        const efficiencyWhPerKm = Math.round((netEnergyUsed * 1000) / distanceKm);
 
-      out.completedTrip = {
-        tripId: `trip_${crypto.randomUUID().slice(0, 8)}`,
-        ownerId: tick.ownerId,
-        vehicleId: tick.vehicleId,
-        startedAt: start.timestampMs,
-        endedAt: tick.timestampMs,
-        startLat: start.lat,
-        startLng: start.lng,
-        endLat: tick.lat,
-        endLng: tick.lng,
-        startAddress: `${start.lat.toFixed(3)}, ${start.lng.toFixed(3)}`,
-        endAddress: tick.destinationName || `${tick.lat.toFixed(3)}, ${tick.lng.toFixed(3)}`,
-        distanceKm,
-        durationSec,
-        startSocPercent: start.socPercent,
-        endSocPercent: tick.socPercent,
-        energyUsedKwh: Number(netEnergyUsed.toFixed(2)),
-        regenEnergyKwh: regenKwh,
-        regenRatioPercent,
-        efficiencyWhPerKm,
-        maxSpeedKmh: Math.round(Math.max(this.driveBuf.maxSpeedKmh, tick.speedKmh)),
-        routePoints: this.driveBuf.routePoints,
-      };
-      this.driveBuf = null;
+        this.driveBuf.routePoints.push({
+          lat: tick.lat,
+          lng: tick.lng,
+          speedKmh: tick.speedKmh,
+          powerKw: 0,
+          t: tick.timestampMs,
+        });
+
+        out.completedTrip = {
+          tripId: reverseTimestampId('trip', tick.timestampMs),
+          ownerId: tick.ownerId,
+          vehicleId: tick.vehicleId,
+          startedAt: start.timestampMs,
+          endedAt: tick.timestampMs,
+          startLat: start.lat,
+          startLng: start.lng,
+          endLat: tick.lat,
+          endLng: tick.lng,
+          startAddress: `${start.lat.toFixed(3)}, ${start.lng.toFixed(3)}`,
+          endAddress: tick.destinationName || `${tick.lat.toFixed(3)}, ${tick.lng.toFixed(3)}`,
+          distanceKm,
+          durationSec,
+          startSocPercent: start.socPercent,
+          endSocPercent: tick.socPercent,
+          energyUsedKwh: Number(netEnergyUsed.toFixed(2)),
+          regenEnergyKwh: regenKwh,
+          regenRatioPercent,
+          efficiencyWhPerKm,
+          maxSpeedKmh: Math.round(Math.max(this.driveBuf.maxSpeedKmh, tick.speedKmh)),
+          routePoints: this.driveBuf.routePoints,
+        };
+        this.driveBuf = null;
+      }
     }
 
     if (tick.chargeState === 'Charging') {
@@ -251,11 +279,19 @@ export class TelemetrySessionAggregator {
           this.chargeBuf.samples.push({ timestampMs: tick.timestampMs, deltaKwh });
         }
         this.chargeBuf.peakPowerKw = Math.max(this.chargeBuf.peakPowerKw, tick.chargerPowerKw);
-        this.chargeBuf.powerCurve.push({
-          t: tick.timestampMs,
-          kw: tick.chargerPowerKw,
-          soc: tick.socPercent,
-        });
+        const lastCurve = this.chargeBuf.powerCurve[this.chargeBuf.powerCurve.length - 1];
+        if (!lastCurve || tick.timestampMs - lastCurve.t >= 10_000 || tick.socPercent !== lastCurve.soc) {
+          this.chargeBuf.powerCurve.push({
+            t: tick.timestampMs,
+            kw: tick.chargerPowerKw,
+            soc: tick.socPercent,
+          });
+          if (this.chargeBuf.powerCurve.length >= 480) {
+            this.chargeBuf.powerCurve = this.chargeBuf.powerCurve.filter(
+              (_pt, idx) => idx === 0 || idx % 2 === 0,
+            );
+          }
+        }
         this.chargeBuf.lastTick = tick;
       }
     } else if (this.chargeBuf) {
@@ -274,10 +310,10 @@ export class TelemetrySessionAggregator {
       if (this.chargeBuf.samples.length === 0) {
         this.chargeBuf.samples.push({ timestampMs: tick.timestampMs, deltaKwh: totalAdded });
       }
-      const costBreakdown = calculateTariffCost(this.chargeBuf.samples, tariff);
+      const costBreakdown = calculateTariffCost(this.chargeBuf.samples, tariff, utcOffsetMinutes);
 
       out.completedCharge = {
-        sessionId: `chg_${crypto.randomUUID().slice(0, 8)}`,
+        sessionId: reverseTimestampId('chg', tick.timestampMs),
         ownerId: tick.ownerId,
         vehicleId: tick.vehicleId,
         chargerType: this.chargeBuf.chargerType,

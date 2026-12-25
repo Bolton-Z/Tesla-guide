@@ -215,6 +215,33 @@ export class FirestoreAppDataStore implements AppDataStore {
     return snap.exists ? (snap.data() as DevicePairingRecord) : null;
   }
 
+  public async claimPairingCodeAtomic(
+    code: string,
+    deviceId: string,
+    nowMs: number,
+  ): Promise<{ ownerId: string; vehicleId: string }> {
+    const ref = this.db.collection('devicePairings').doc(code);
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) {
+        throw new Error('PAIRING_CODE_NOT_FOUND');
+      }
+      const rec = snap.data() as DevicePairingRecord;
+      if (rec.status === 'CLAIMED') {
+        throw new Error('PAIRING_CODE_USED');
+      }
+      if (nowMs > rec.expiresAt) {
+        throw new Error('PAIRING_CODE_EXPIRED');
+      }
+      tx.update(ref, {
+        status: 'CLAIMED',
+        claimedDeviceId: deviceId,
+        claimedAt: nowMs,
+      });
+      return { ownerId: rec.ownerId, vehicleId: rec.vehicleId };
+    });
+  }
+
   public async setVehicleTelemetryStreamEnabled(uid: string, enabled: boolean): Promise<void> {
     const vehicles = await this.listVehiclesByOwner(uid);
     await Promise.all(

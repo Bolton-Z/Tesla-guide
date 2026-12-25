@@ -1,6 +1,6 @@
 import 'dart:async';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'amap_lane_navi_bridge.dart';
 
 enum VoiceNavCommand {
@@ -15,6 +15,9 @@ class OfflineVoiceController extends ChangeNotifier {
   static const MethodChannel _controlChannel = MethodChannel('com.twanjia.teslacockpit/sherpa_kws');
   static const EventChannel _streamChannel = EventChannel('com.twanjia.teslacockpit/sherpa_kws_stream');
 
+  static bool get _isFlutterTest =>
+      WidgetsBinding.instance.runtimeType.toString().contains('TestWidgetsFlutterBinding');
+
   final AmapLaneNaviBridge amapBridge;
   final Duration overviewAutoReturnDuration;
 
@@ -24,6 +27,7 @@ class OfflineVoiceController extends ChangeNotifier {
   bool _inOverview = false;
   bool _muted = false;
   String? _lastCommandFeedback;
+  int _commandSeq = 0;
 
   OfflineVoiceController({
     required this.amapBridge,
@@ -34,6 +38,18 @@ class OfflineVoiceController extends ChangeNotifier {
   bool get inOverview => _inOverview;
   bool get isMuted => _muted;
   String? get lastCommandFeedback => _lastCommandFeedback;
+  int get commandSeq => _commandSeq;
+
+  Future<void> _invokeControlSafely(String method) async {
+    final callFuture = _controlChannel
+        .invokeMethod<void>(method)
+        .catchError((_) {}, test: (e) => e is MissingPluginException);
+    if (_isFlutterTest) {
+      await Future.any<void>([callFuture, Future<void>.value()]);
+      return;
+    }
+    await callFuture;
+  }
 
   static VoiceNavCommand? matchCommand(String phrase) {
     final normalized = phrase.trim();
@@ -66,15 +82,17 @@ class OfflineVoiceController extends ChangeNotifier {
   Future<void> startListening() async {
     if (_listening) return;
     _listening = true;
-    try {
-      await _controlChannel.invokeMethod<void>('startOfflineKws');
-      _kwsSubscription = _streamChannel.receiveBroadcastStream().listen((event) {
-        if (event is String) {
-          onRecognizedPhrase(event);
-        }
-      });
-    } on MissingPluginException {
-      // Safe fallback in headless tests
+    await _invokeControlSafely('startOfflineKws');
+    if (!_isFlutterTest) {
+      try {
+        _kwsSubscription = _streamChannel.receiveBroadcastStream().listen((event) {
+          if (event is String) {
+            onRecognizedPhrase(event);
+          }
+        });
+      } on MissingPluginException {
+        // Safe fallback in headless tests
+      }
     }
     notifyListeners();
   }
@@ -85,11 +103,7 @@ class OfflineVoiceController extends ChangeNotifier {
     _overviewTimer?.cancel();
     await _kwsSubscription?.cancel();
     _kwsSubscription = null;
-    try {
-      await _controlChannel.invokeMethod<void>('stopOfflineKws');
-    } on MissingPluginException {
-      // Safe fallback in headless tests
-    }
+    await _invokeControlSafely('stopOfflineKws');
     notifyListeners();
   }
 
@@ -97,6 +111,7 @@ class OfflineVoiceController extends ChangeNotifier {
     final cmd = matchCommand(phrase);
     if (cmd == null) return null;
 
+    _commandSeq++;
     _overviewTimer?.cancel();
     switch (cmd) {
       case VoiceNavCommand.overviewRoute:

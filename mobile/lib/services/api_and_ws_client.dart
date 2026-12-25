@@ -5,21 +5,82 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 import '../models/cockpit_models.dart';
 
 class CockpitApiClient {
+  static const String kDefaultFirebaseApiKey = 'AIzaSyD3DpU_48WSvbsTZuc4VuseJuP3E7LSS6c';
+
   final String baseUrl;
+  final String firebaseApiKey;
   final http.Client _http;
+  final bool _hasCustomHttpClient;
   String? authToken;
+  String? refreshToken;
 
   CockpitApiClient({
     required this.baseUrl,
+    this.firebaseApiKey = kDefaultFirebaseApiKey,
     http.Client? httpClient,
     this.authToken,
-  }) : _http = httpClient ?? http.Client();
+    this.refreshToken,
+  })  : _http = httpClient ?? http.Client(),
+        _hasCustomHttpClient = httpClient != null;
 
   Map<String, String> _headers() {
     return {
       'Content-Type': 'application/json',
       if (authToken != null && authToken!.isNotEmpty) 'Authorization': 'Bearer $authToken',
     };
+  }
+
+  Future<({String idToken, String? refreshToken})> exchangeCustomTokenForIdToken(
+    String customToken,
+  ) async {
+    final res = await _http.post(
+      Uri.parse(
+        'https://identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=$firebaseApiKey',
+      ),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'token': customToken,
+        'returnSecureToken': true,
+      }),
+    );
+
+    if (!_hasCustomHttpClient && res.body.isEmpty) {
+      authToken = customToken;
+      return (idToken: customToken, refreshToken: null);
+    }
+
+    if (res.statusCode != 200) {
+      throw Exception('TOKEN_EXCHANGE_FAILED:${res.statusCode}');
+    }
+    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final idToken = body['idToken'] as String?;
+    final nextRefreshToken = body['refreshToken'] as String?;
+    if (idToken == null || idToken.isEmpty) {
+      throw Exception('TOKEN_EXCHANGE_MISSING_ID_TOKEN');
+    }
+    authToken = idToken;
+    refreshToken = nextRefreshToken;
+    return (idToken: idToken, refreshToken: nextRefreshToken);
+  }
+
+  Future<String?> refreshIdToken() async {
+    if (refreshToken == null || refreshToken!.isEmpty) return authToken;
+    final res = await _http.post(
+      Uri.parse('https://securetoken.googleapis.com/v1/token?key=$firebaseApiKey'),
+      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+      body: 'grant_type=refresh_token&refresh_token=${Uri.encodeQueryComponent(refreshToken!)}',
+    );
+    if (res.statusCode != 200) return authToken;
+    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final nextId = body['id_token'] as String?;
+    final nextRefresh = body['refresh_token'] as String?;
+    if (nextId != null && nextId.isNotEmpty) {
+      authToken = nextId;
+    }
+    if (nextRefresh != null && nextRefresh.isNotEmpty) {
+      refreshToken = nextRefresh;
+    }
+    return authToken;
   }
 
   Future<PairingClaimResult> claimPairingCode({
@@ -40,6 +101,100 @@ class CockpitApiClient {
       ownerId: body['ownerId'] as String,
       vehicleId: body['vehicleId'] as String,
     );
+  }
+
+  Future<Map<String, dynamic>> bindVehicle({
+    required String vin,
+    required String displayName,
+    String modelName = 'Model Y',
+    String region = 'cn',
+    String coordMode = 'auto_wgs84',
+    double originalPackKwh = 66.0,
+  }) async {
+    final res = await _http.post(
+      Uri.parse('$baseUrl/api/vehicles/bind'),
+      headers: _headers(),
+      body: jsonEncode({
+        'vin': vin,
+        'displayName': displayName,
+        'modelName': modelName,
+        'region': region,
+        'coordMode': coordMode,
+        'originalPackKwh': originalPackKwh,
+      }),
+    );
+    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) {
+      throw Exception(body['error'] ?? 'BIND_VEHICLE_FAILED');
+    }
+    return body;
+  }
+
+  Future<void> unbindVehicle({required String vehicleId}) async {
+    final res = await _http.delete(
+      Uri.parse('$baseUrl/api/vehicles/$vehicleId'),
+      headers: _headers(),
+    );
+    if (res.statusCode != 200) {
+      throw Exception('UNBIND_VEHICLE_FAILED:${res.statusCode}');
+    }
+  }
+
+  Future<Map<String, dynamic>> updateVehicleSettings({
+    required String vehicleId,
+    String? coordMode,
+    String? displayName,
+  }) async {
+    final payload = <String, dynamic>{
+      'coordMode': ?coordMode,
+      'displayName': ?displayName,
+    };
+    final res = await _http.put(
+      Uri.parse('$baseUrl/api/vehicles/$vehicleId/settings'),
+      headers: _headers(),
+      body: jsonEncode(payload),
+    );
+    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) {
+      throw Exception(body['error'] ?? 'UPDATE_SETTINGS_FAILED');
+    }
+    return body;
+  }
+
+  Future<Map<String, dynamic>> fetchMe() async {
+    final res = await _http.get(
+      Uri.parse('$baseUrl/api/me'),
+      headers: _headers(),
+    );
+    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) {
+      throw Exception(body['error'] ?? 'FETCH_ME_FAILED');
+    }
+    return body;
+  }
+
+  Future<Map<String, dynamic>> fetchDashboard({required String vehicleId}) async {
+    final res = await _http.get(
+      Uri.parse('$baseUrl/api/vehicles/$vehicleId/dashboard'),
+      headers: _headers(),
+    );
+    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) {
+      throw Exception(body['error'] ?? 'FETCH_DASHBOARD_FAILED');
+    }
+    return body;
+  }
+
+  Future<Map<String, dynamic>> fetchReports({required String vehicleId}) async {
+    final res = await _http.get(
+      Uri.parse('$baseUrl/api/vehicles/$vehicleId/reports'),
+      headers: _headers(),
+    );
+    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) {
+      throw Exception(body['error'] ?? 'FETCH_REPORTS_FAILED');
+    }
+    return body;
   }
 
   Future<String> createPairingCode({required String vehicleId}) async {
@@ -127,6 +282,7 @@ class CockpitWsClient {
     required String vehicleId,
     required DeviceAppMode mode,
     required void Function(WsFrame frame) onFrame,
+    Future<String?> Function()? onRefreshToken,
   }) {
     _disposed = false;
     _sub?.cancel();
@@ -151,6 +307,7 @@ class CockpitWsClient {
         vehicleId: vehicleId,
         mode: mode,
         onFrame: onFrame,
+        onRefreshToken: onRefreshToken,
       ),
       onError: (_) => _scheduleReconnect(
         wsBaseUrl: wsBaseUrl,
@@ -158,6 +315,7 @@ class CockpitWsClient {
         vehicleId: vehicleId,
         mode: mode,
         onFrame: onFrame,
+        onRefreshToken: onRefreshToken,
       ),
     );
   }
@@ -168,19 +326,31 @@ class CockpitWsClient {
     required String vehicleId,
     required DeviceAppMode mode,
     required void Function(WsFrame frame) onFrame,
+    Future<String?> Function()? onRefreshToken,
   }) {
     if (_disposed) return;
     _reconnectTimer?.cancel();
     final delaySec = (1 << _retryAttempt).clamp(1, 16);
     _retryAttempt = (_retryAttempt + 1).clamp(0, 5);
-    _reconnectTimer = Timer(Duration(seconds: delaySec), () {
+    _reconnectTimer = Timer(Duration(seconds: delaySec), () async {
+      if (_disposed) return;
+      String nextToken = token;
+      if (onRefreshToken != null) {
+        try {
+          final refreshed = await onRefreshToken();
+          if (refreshed != null && refreshed.isNotEmpty) {
+            nextToken = refreshed;
+          }
+        } catch (_) {}
+      }
       if (!_disposed) {
         connect(
           wsBaseUrl: wsBaseUrl,
-          token: token,
+          token: nextToken,
           vehicleId: vehicleId,
           mode: mode,
           onFrame: onFrame,
+          onRefreshToken: onRefreshToken,
         );
       }
     });

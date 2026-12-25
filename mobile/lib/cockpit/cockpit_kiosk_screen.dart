@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import '../models/cockpit_models.dart';
 import '../state/app_mode_controller.dart';
@@ -11,6 +12,7 @@ class CockpitKioskScreen extends StatefulWidget {
   final AmapLaneNaviBridge amapBridge;
   final OfflineVoiceController voiceController;
   final DevicePowerController powerController;
+  final bool useNativePlatformView;
 
   const CockpitKioskScreen({
     super.key,
@@ -18,6 +20,7 @@ class CockpitKioskScreen extends StatefulWidget {
     required this.amapBridge,
     required this.voiceController,
     required this.powerController,
+    this.useNativePlatformView = false,
   });
 
   @override
@@ -27,29 +30,72 @@ class CockpitKioskScreen extends StatefulWidget {
 class _CockpitKioskScreenState extends State<CockpitKioskScreen> {
   String? _appliedDestKey;
   Timer? _toastClearTimer;
+  Timer? _voicePillTimer;
+  String? _activeVoicePill;
+  int _lastSeenCommandSeq = 0;
   bool _launchExternalAmapFallback = false;
 
   @override
   void initState() {
     super.initState();
+    _lastSeenCommandSeq = widget.voiceController.commandSeq;
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    SystemChrome.setPreferredOrientations(const [
+      DeviceOrientation.landscapeLeft,
+      DeviceOrientation.landscapeRight,
+    ]);
+
     widget.controller.addListener(_onAppStateChanged);
-    widget.voiceController.addListener(_onSubControllerChanged);
+    widget.voiceController.addListener(_onVoiceControllerChanged);
     widget.powerController.addListener(_onSubControllerChanged);
-    widget.voiceController.startListening();
+
+    // Sync initial sleep state BEFORE opening microphone so sleeping spare phones never listen
+    if (widget.controller.powerState == CockpitPowerState.sleeping ||
+        widget.powerController.isSleeping) {
+      widget.powerController.sleepNow();
+      widget.voiceController.stopListening();
+    } else {
+      widget.voiceController.startListening();
+    }
     _syncNavigationWithState();
   }
 
   @override
   void dispose() {
     _toastClearTimer?.cancel();
+    _voicePillTimer?.cancel();
     widget.controller.removeListener(_onAppStateChanged);
-    widget.voiceController.removeListener(_onSubControllerChanged);
+    widget.voiceController.removeListener(_onVoiceControllerChanged);
     widget.powerController.removeListener(_onSubControllerChanged);
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    SystemChrome.setPreferredOrientations(const [
+      DeviceOrientation.portraitUp,
+      DeviceOrientation.landscapeLeft,
+      DeviceOrientation.landscapeRight,
+    ]);
     super.dispose();
   }
 
   void _onSubControllerChanged() {
     if (mounted) setState(() {});
+  }
+
+  void _onVoiceControllerChanged() {
+    if (!mounted) return;
+    if (widget.voiceController.commandSeq != _lastSeenCommandSeq) {
+      _lastSeenCommandSeq = widget.voiceController.commandSeq;
+      final feedback = widget.voiceController.lastCommandFeedback;
+      if (feedback != null && feedback.isNotEmpty) {
+        _activeVoicePill = feedback;
+        _voicePillTimer?.cancel();
+        _voicePillTimer = Timer(const Duration(milliseconds: 1500), () {
+          if (mounted) {
+            setState(() => _activeVoicePill = null);
+          }
+        });
+      }
+    }
+    setState(() {});
   }
 
   void _onAppStateChanged() {
@@ -144,6 +190,14 @@ class _CockpitKioskScreenState extends State<CockpitKioskScreen> {
                   },
                 ),
                 ListTile(
+                  leading: const Icon(Icons.screen_lock_portrait, color: Colors.white70),
+                  title: const Text('授权安卓设备管理器锁屏权限 (锁车彻底息屏)', style: TextStyle(color: Colors.white)),
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    widget.powerController.requestDeviceAdmin();
+                  },
+                ),
+                ListTile(
                   leading: const Icon(Icons.phone_iphone, color: Colors.white70),
                   title: const Text('退出专机模式，切回随身主力机管家', style: TextStyle(color: Colors.white)),
                   onTap: () {
@@ -163,9 +217,17 @@ class _CockpitKioskScreenState extends State<CockpitKioskScreen> {
   Widget build(BuildContext context) {
     // Full OLED #000000 0-pixel-power standby overlay when vehicle is locked & unoccupied
     if (widget.powerController.isSleeping) {
-      return const Scaffold(
+      return Scaffold(
         backgroundColor: Colors.black,
-        body: SizedBox.expand(),
+        body: GestureDetector(
+          key: const Key('oled_blackout_wake_target'),
+          behavior: HitTestBehavior.opaque,
+          onDoubleTap: () {
+            widget.powerController.wakeNow();
+            widget.voiceController.startListening();
+          },
+          child: const SizedBox.expand(),
+        ),
       );
     }
 
@@ -184,6 +246,7 @@ class _CockpitKioskScreenState extends State<CockpitKioskScreen> {
             destinationName: dest?.name,
             speedKmh: speedKmh,
             overviewMode: widget.voiceController.inOverview,
+            useNativePlatformView: widget.useNativePlatformView,
           ),
 
           // Transient 3-second destination sync toast pill
@@ -205,6 +268,32 @@ class _CockpitKioskScreenState extends State<CockpitKioskScreen> {
                       color: Color(0xFF04130D),
                       fontSize: 14,
                       fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+
+          // Transient 1.5-second offline voice command confirmation pill
+          if (_activeVoicePill != null)
+            Positioned(
+              bottom: 62,
+              left: 24,
+              right: 24,
+              child: Center(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 9),
+                  decoration: BoxDecoration(
+                    color: const Color(0xE61E3A8A),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: const Color(0xFF60A5FA)),
+                  ),
+                  child: Text(
+                    _activeVoicePill!,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
                     ),
                   ),
                 ),

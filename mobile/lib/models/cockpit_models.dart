@@ -122,6 +122,8 @@ class VehicleSummary {
   final String modelName;
   final String region;
   final String coordMode;
+  final bool virtualKeyPaired;
+  final bool teslaAuthorized;
   final bool telemetryStreamEnabled;
   final VehicleTelemetryTick? latestTick;
 
@@ -133,6 +135,8 @@ class VehicleSummary {
     required this.modelName,
     required this.region,
     required this.coordMode,
+    this.virtualKeyPaired = true,
+    this.teslaAuthorized = true,
     required this.telemetryStreamEnabled,
     this.latestTick,
   });
@@ -147,6 +151,8 @@ class VehicleSummary {
       modelName: (json['modelName'] as String?) ?? 'Model Y',
       region: (json['region'] as String?) ?? 'cn',
       coordMode: (json['coordMode'] as String?) ?? 'auto_wgs84',
+      virtualKeyPaired: json['virtualKeyPaired'] != false,
+      teslaAuthorized: json['teslaAuthorized'] != false,
       telemetryStreamEnabled: json['telemetryStreamEnabled'] != false,
       latestTick: tickMap != null ? VehicleTelemetryTick.fromJson(tickMap) : null,
     );
