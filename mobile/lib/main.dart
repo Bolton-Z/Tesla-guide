@@ -11,7 +11,7 @@ import 'state/app_mode_controller.dart';
 
 const String kDefaultCloudBaseUrl = String.fromEnvironment(
   'TESLA_COCKPIT_API_URL',
-  defaultValue: 'https://tesla-cockpit-270449866815.asia-south1.run.app',
+  defaultValue: 'https://twanjia-cockpit.cloud.run',
 );
 
 Future<void> main() async {

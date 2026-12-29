@@ -397,6 +397,12 @@ export function createServerApp(deps: AppDependencies): {
       });
   }
 
+  function resolveTeslaPublicHost(req: Request): string {
+    return (process.env.TESLA_PUBLIC_HOST || req.get('host') || 'localhost:8080')
+      .replace(/^https?:\/\//, '')
+      .replace(/\/.*$/, '');
+  }
+
   function requireCompanionOwner(req: AuthedRequest, res: Response, next: NextFunction): void {
     if (req.caller?.deviceRole === 'spare_cockpit') {
       res.status(403).json({ error: 'SPARE_COCKPIT_FORBIDDEN' });
@@ -424,7 +430,32 @@ export function createServerApp(deps: AppDependencies): {
       const subscription = await deps.dataStore.getSubscription(caller.uid);
       const entitlement = await membership.evaluateEntitlement(caller.uid, nowMs);
       const orders = await deps.dataStore.listOrders(caller.uid);
-      res.json({ profile, vehicles, subscription, entitlement, orders, plans: MEMBERSHIP_PLANS });
+
+      const primaryVehicle = vehicles[0];
+      const connectRegion: TeslaRegion = primaryVehicle?.region ?? 'cn';
+      const connectState = primaryVehicle?.vehicleId ?? 'pending';
+      const publicHost = resolveTeslaPublicHost(req);
+      const teslaConnect = {
+        clientConfigured: Boolean(process.env.TESLA_CLIENT_ID),
+        publicHost,
+        oauthUrl: buildTeslaOAuthAuthorizeUrl({
+          region: connectRegion,
+          clientId: process.env.TESLA_CLIENT_ID || 'tesla_3p_client_configured_in_env',
+          redirectUri: `https://${publicHost}/api/tesla/oauth/callback`,
+          state: connectState,
+        }),
+        virtualKeyUrl: buildVirtualKeyPairingUrl(connectRegion, publicHost),
+      };
+
+      res.json({
+        profile,
+        vehicles,
+        subscription,
+        entitlement,
+        orders,
+        plans: MEMBERSHIP_PLANS,
+        teslaConnect,
+      });
     }),
   );
 
@@ -496,14 +527,14 @@ export function createServerApp(deps: AppDependencies): {
       });
       await deps.dataStore.saveBatterySnapshot(initialSoh);
 
-      const hostHeader = req.get('host') || 'localhost:8080';
+      const publicHost = resolveTeslaPublicHost(req);
       const oauthUrl = buildTeslaOAuthAuthorizeUrl({
         region,
         clientId: process.env.TESLA_CLIENT_ID || 'tesla_3p_client_configured_in_env',
-        redirectUri: `https://${hostHeader}/api/tesla/oauth/callback`,
+        redirectUri: `https://${publicHost}/api/tesla/oauth/callback`,
         state: vehicleId,
       });
-      const virtualKeyUrl = buildVirtualKeyPairingUrl(region, hostHeader);
+      const virtualKeyUrl = buildVirtualKeyPairingUrl(region, publicHost);
 
       res.json({
         vehicle,

@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import WebSocket from 'ws';
 import type http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -305,5 +307,54 @@ describe('Whole-Branch Review Regression Suite (Findings #1, #4, #5, #6, #7, #8,
     expect(done.completedTrip).toBeDefined();
     expect(done.completedTrip!.routePoints.length).toBeLessThanOrEqual(1500);
     expect(done.completedTrip!.distanceKm).toBeCloseTo(60, 0);
+  });
+
+  it('pins EC P-256 public key PEM from config/tesla-3p-public-key.pem and honors TESLA_CLIENT_ID / TESLA_PUBLIC_HOST', async () => {
+    const origClientId = process.env.TESLA_CLIENT_ID;
+    const origPublicHost = process.env.TESLA_PUBLIC_HOST;
+    const origPem = process.env.TESLA_PUBLIC_KEY_PEM;
+    delete process.env.TESLA_PUBLIC_KEY_PEM;
+    process.env.TESLA_CLIENT_ID = '007e3ab2-d1a6-49ca-a92b-c3af80a70190';
+    process.env.TESLA_PUBLIC_HOST = 'twanjia-cockpit.cloud.run';
+
+    try {
+      const { httpServer } = createServerApp({
+        dataStore: new InMemoryAppDataStore(),
+        verifyToken: async (t) => ({ uid: t, email: `${t}@test.com` }),
+      });
+      activeServer = httpServer;
+      await new Promise<void>((r) => httpServer.listen(0, '127.0.0.1', () => r()));
+      const port = (httpServer.address() as AddressInfo).port;
+      const base = `http://127.0.0.1:${port}`;
+
+      const pemRes = await fetch(`${base}/.well-known/appspecific/com.tesla.3p.public-key.pem`);
+      expect(pemRes.status).toBe(200);
+      const servedPem = await pemRes.text();
+      const expectedPem = fs.readFileSync(
+        path.resolve(process.cwd(), 'config', 'tesla-3p-public-key.pem'),
+        'utf8',
+      );
+      expect(servedPem).toBe(expectedPem);
+
+      const bindRes = await fetch(`${base}/api/vehicles/bind`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer owner_cn', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vin: 'LRW3E7FA9PC999999', region: 'cn', displayName: 'Model Y' }),
+      });
+      expect(bindRes.status).toBe(200);
+      const body = (await bindRes.json()) as { oauthUrl: string; virtualKeyUrl: string };
+      expect(body.oauthUrl).toContain('client_id=007e3ab2-d1a6-49ca-a92b-c3af80a70190');
+      expect(body.oauthUrl).toContain(
+        'redirect_uri=https%3A%2F%2Ftwanjia-cockpit.cloud.run%2Fapi%2Ftesla%2Foauth%2Fcallback',
+      );
+      expect(body.virtualKeyUrl).toBe('https://tesla.cn/_ak/twanjia-cockpit.cloud.run');
+    } finally {
+      if (origClientId === undefined) delete process.env.TESLA_CLIENT_ID;
+      else process.env.TESLA_CLIENT_ID = origClientId;
+      if (origPublicHost === undefined) delete process.env.TESLA_PUBLIC_HOST;
+      else process.env.TESLA_PUBLIC_HOST = origPublicHost;
+      if (origPem === undefined) delete process.env.TESLA_PUBLIC_KEY_PEM;
+      else process.env.TESLA_PUBLIC_KEY_PEM = origPem;
+    }
   });
 });

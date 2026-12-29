@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { CoordMode, TelemetryTick, TeslaRegion, VehicleRecord } from '../shared/types.js';
 
 let generatedKeyPem: string | null = null;
+let cachedFileKeyPem: string | null = null;
 
 export function resolveTeslaRegionEndpoints(region: TeslaRegion): {
   authBaseUrl: string;
@@ -44,7 +47,14 @@ export function buildVirtualKeyPairingUrl(region: TeslaRegion, publicHost: strin
 
 export function getTeslaPublicKeyPem(): string {
   if (process.env.TESLA_PUBLIC_KEY_PEM) {
-    return process.env.TESLA_PUBLIC_KEY_PEM;
+    return process.env.TESLA_PUBLIC_KEY_PEM.replace(/\\n/g, '\n');
+  }
+  const pinnedKeyPath = path.resolve(process.cwd(), 'config', 'tesla-3p-public-key.pem');
+  if (fs.existsSync(pinnedKeyPath)) {
+    if (!cachedFileKeyPem) {
+      cachedFileKeyPem = fs.readFileSync(pinnedKeyPath, 'utf8');
+    }
+    return cachedFileKeyPem;
   }
   if (!generatedKeyPem) {
     const { publicKey } = crypto.generateKeyPairSync('ec', {

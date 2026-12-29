@@ -64,6 +64,7 @@ export function App(): React.ReactElement {
   const [powerState, setPowerState] = useState<'AWAKE' | 'SLEEPING'>('AWAKE');
   const [cockpitLockedReason, setCockpitLockedReason] = useState<string | null>(null);
   const [pairingInfo, setPairingInfo] = useState<{ code: string; expiresAt: number } | null>(null);
+  const [teslaLinks, setTeslaLinks] = useState<{ oauthUrl: string; virtualKeyUrl: string } | null>(null);
 
   // Forms
   const [vinInput, setVinInput] = useState('LRW3E7FA9PC888888');
@@ -106,8 +107,29 @@ export function App(): React.ReactElement {
         setSohList([]);
         setSubscription(null);
         setOrders([]);
+        setTeslaLinks(null);
         return;
       }
+
+      void u.getIdToken().then(async (token) => {
+        try {
+          const res = await fetch('/api/me', {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (!res.ok) return;
+          const data = (await res.json()) as {
+            teslaConnect?: { oauthUrl?: string; virtualKeyUrl?: string };
+          };
+          if (data.teslaConnect?.oauthUrl && data.teslaConnect?.virtualKeyUrl) {
+            setTeslaLinks({
+              oauthUrl: data.teslaConnect.oauthUrl,
+              virtualKeyUrl: data.teslaConnect.virtualKeyUrl,
+            });
+          }
+        } catch {
+          // Ignore transient network hiccup during sign-in hydration
+        }
+      });
 
       unsubs.push(
         onSnapshot(
@@ -320,6 +342,9 @@ export function App(): React.ReactElement {
     if (!res) return;
     const data = await res.json();
     if (res.ok) {
+      if (data.oauthUrl && data.virtualKeyUrl) {
+        setTeslaLinks({ oauthUrl: data.oauthUrl, virtualKeyUrl: data.virtualKeyUrl });
+      }
       showToast('车辆绑定成功，已激活 15 天全功能 VIP 试用！');
     } else {
       setErrorBanner(data.error || '绑定车辆失败');
@@ -970,6 +995,28 @@ export function App(): React.ReactElement {
                   解绑当前车辆
                 </button>
               </div>
+              {teslaLinks && (
+                <div className="input-row" style={{ marginTop: 12 }}>
+                  <a
+                    className="btn btn-primary"
+                    href={teslaLinks.oauthUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{ textDecoration: 'none' }}
+                  >
+                    前往特斯拉官方授权 (OAuth)
+                  </a>
+                  <a
+                    className="btn"
+                    href={teslaLinks.virtualKeyUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{ textDecoration: 'none' }}
+                  >
+                    一键配对车机虚拟钥匙
+                  </a>
+                </div>
+              )}
             </section>
           )}
         </div>
