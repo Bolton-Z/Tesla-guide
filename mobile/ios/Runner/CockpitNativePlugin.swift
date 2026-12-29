@@ -134,7 +134,7 @@ public class CockpitNativePlugin: NSObject, FlutterPlugin, FlutterStreamHandler 
     manager.calculateDriveRoute(
       withEnd: [endPoint],
       wayPoints: nil,
-      drivingStrategy: .DrivingStrategyMultipleAvoidCongestion
+      drivingStrategy: .drivingStrategyMultipleAvoidCongestion
     )
   }
 
@@ -230,7 +230,7 @@ public class CockpitNativePlugin: NSObject, FlutterPlugin, FlutterStreamHandler 
       DispatchQueue.main.async {
         #if canImport(AMapNaviKit)
         if self.isNavigating {
-          self.driveManager?.recalculateDriveRoute(with: .DrivingStrategyMultipleAvoidCongestion)
+          self.driveManager?.recalculateDriveRoute(with: .drivingStrategyMultipleAvoidCongestion)
         } else if self.pendingDestination != nil {
           self.calculatePendingDestination()
         }
