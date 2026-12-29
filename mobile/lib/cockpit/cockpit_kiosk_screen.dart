@@ -27,7 +27,8 @@ class CockpitKioskScreen extends StatefulWidget {
   State<CockpitKioskScreen> createState() => _CockpitKioskScreenState();
 }
 
-class _CockpitKioskScreenState extends State<CockpitKioskScreen> {
+class _CockpitKioskScreenState extends State<CockpitKioskScreen>
+    with WidgetsBindingObserver {
   String? _appliedDestKey;
   Timer? _toastClearTimer;
   Timer? _voicePillTimer;
@@ -38,6 +39,7 @@ class _CockpitKioskScreenState extends State<CockpitKioskScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _lastSeenCommandSeq = widget.voiceController.commandSeq;
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     SystemChrome.setPreferredOrientations(const [
@@ -54,7 +56,9 @@ class _CockpitKioskScreenState extends State<CockpitKioskScreen> {
         widget.powerController.isSleeping) {
       widget.powerController.sleepNow();
       widget.voiceController.stopListening();
+      widget.amapBridge.onHostLifecycle('paused');
     } else {
+      widget.amapBridge.onHostLifecycle('resumed');
       widget.voiceController.startListening();
     }
     _syncNavigationWithState();
@@ -62,11 +66,13 @@ class _CockpitKioskScreenState extends State<CockpitKioskScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _toastClearTimer?.cancel();
     _voicePillTimer?.cancel();
     widget.controller.removeListener(_onAppStateChanged);
     widget.voiceController.removeListener(_onVoiceControllerChanged);
     widget.powerController.removeListener(_onSubControllerChanged);
+    widget.amapBridge.onHostLifecycle('paused');
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     SystemChrome.setPreferredOrientations(const [
       DeviceOrientation.portraitUp,
@@ -74,6 +80,22 @@ class _CockpitKioskScreenState extends State<CockpitKioskScreen> {
       DeviceOrientation.landscapeRight,
     ]);
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      if (!widget.powerController.isSleeping) {
+        widget.amapBridge.onHostLifecycle('resumed');
+        widget.voiceController.startListening();
+      }
+    } else if (state == AppLifecycleState.paused) {
+      widget.amapBridge.onHostLifecycle('paused');
+      widget.voiceController.stopListening();
+    } else if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden) {
+      widget.amapBridge.onHostLifecycle('paused');
+    }
   }
 
   void _onSubControllerChanged() {
@@ -109,9 +131,11 @@ class _CockpitKioskScreenState extends State<CockpitKioskScreen> {
     if (widget.controller.powerState == CockpitPowerState.sleeping) {
       widget.powerController.sleepNow();
       widget.voiceController.stopListening();
+      widget.amapBridge.onHostLifecycle('paused');
     } else if (widget.powerController.isSleeping &&
         widget.controller.powerState == CockpitPowerState.awake) {
       widget.powerController.wakeNow();
+      widget.amapBridge.onHostLifecycle('resumed');
       widget.voiceController.startListening();
     }
 
@@ -224,6 +248,7 @@ class _CockpitKioskScreenState extends State<CockpitKioskScreen> {
           behavior: HitTestBehavior.opaque,
           onDoubleTap: () {
             widget.powerController.wakeNow();
+            widget.amapBridge.onHostLifecycle('resumed');
             widget.voiceController.startListening();
           },
           child: const SizedBox.expand(),

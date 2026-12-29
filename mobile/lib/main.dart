@@ -14,6 +14,11 @@ const String kDefaultCloudBaseUrl = String.fromEnvironment(
   defaultValue: 'https://twanjia-cockpit.cloud.run',
 );
 
+const bool kUseNativeAmapPlatformView = bool.fromEnvironment(
+  'USE_NATIVE_AMAP_VIEW',
+  defaultValue: true,
+);
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final prefs = await SharedPreferences.getInstance();
@@ -74,6 +79,7 @@ class _TeslaCockpitAppState extends State<TeslaCockpitApp> {
               amapBridge: _amapBridge,
               voiceController: _voiceController,
               powerController: _powerController,
+              useNativePlatformView: kUseNativeAmapPlatformView,
             )
           : CompanionShell(controller: widget.controller),
     );

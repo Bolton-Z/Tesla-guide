@@ -1,6 +1,8 @@
 import 'package:flutter/foundation.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 
 class AmapLaneNaviBridge {
   static const MethodChannel _channel = MethodChannel('com.twanjia.teslacockpit/amap_navi');
@@ -52,6 +54,10 @@ class AmapLaneNaviBridge {
     await _invokeSafely('recalculateRoute', {'avoidCongestion': true});
   }
 
+  Future<void> onHostLifecycle(String state) async {
+    await _invokeSafely('onHostLifecycle', {'state': state});
+  }
+
   Future<void> openOfficialAmapUriFallback({
     required double gcjLat,
     required double gcjLng,
@@ -82,16 +88,43 @@ class AmapLanePlatformSurface extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (useNativePlatformView && !kIsWeb) {
+      final creationParams = <String, dynamic>{
+        'destinationName': destinationName ?? '',
+        'overviewMode': overviewMode,
+      };
       if (defaultTargetPlatform == TargetPlatform.android) {
-        return const AndroidView(
+        return PlatformViewLink(
           viewType: 'com.twanjia.teslacockpit/amap_navi_view',
-          creationParamsCodec: StandardMessageCodec(),
+          surfaceFactory: (context, controller) {
+            return AndroidViewSurface(
+              controller: controller as AndroidViewController,
+              gestureRecognizers:
+                  const <Factory<OneSequenceGestureRecognizer>>{},
+              hitTestBehavior: PlatformViewHitTestBehavior.opaque,
+            );
+          },
+          onCreatePlatformView: (params) {
+            return PlatformViewsService.initExpensiveAndroidView(
+              id: params.id,
+              viewType: 'com.twanjia.teslacockpit/amap_navi_view',
+              layoutDirection: TextDirection.ltr,
+              creationParams: creationParams,
+              creationParamsCodec: const StandardMessageCodec(),
+              onFocus: () {
+                params.onFocusChanged(true);
+              },
+            )
+              ..addOnPlatformViewCreatedListener(params.onPlatformViewCreated)
+              ..create();
+          },
         );
       }
       if (defaultTargetPlatform == TargetPlatform.iOS) {
-        return const UiKitView(
+        return UiKitView(
           viewType: 'com.twanjia.teslacockpit/amap_navi_view',
-          creationParamsCodec: StandardMessageCodec(),
+          layoutDirection: TextDirection.ltr,
+          creationParams: creationParams,
+          creationParamsCodec: const StandardMessageCodec(),
         );
       }
     }

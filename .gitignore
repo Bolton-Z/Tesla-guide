@@ -11,3 +11,7 @@ mobile/.dart_tool/
 mobile/build/
 mobile/.flutter-plugins
 mobile/.flutter-plugins-dependencies
+*.jks
+*.keystore
+mobile/android/key.properties
+mobile/ios/Flutter/Secrets.xcconfig
