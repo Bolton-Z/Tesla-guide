@@ -1,6 +1,7 @@
 name: Tesla Cockpit Backend & Mobile CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [main, "feat/**"]
   pull_request:
@@ -16,7 +17,7 @@ jobs:
       - run: bun run build
       - run: bun run test
 
-  flutter-ios-macos-verify:
+  flutter-ios-macos-build:
     runs-on: macos-latest
     defaults:
       run:
@@ -26,7 +27,36 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+      - name: Configure iOS Amap Key from GitHub Secret (if present)
+        env:
+          AMAP_IOS_API_KEY: ${{ secrets.AMAP_IOS_API_KEY }}
+        run: |
+          if [ -n "$AMAP_IOS_API_KEY" ]; then
+            printf 'AMAP_IOS_API_KEY=%s\n' "$AMAP_IOS_API_KEY" > ios/Flutter/Secrets.xcconfig
+            echo "Secrets.xcconfig generated from GitHub Secret."
+          else
+            echo "AMAP_IOS_API_KEY secret not set; building without embedded iOS Amap key."
+          fi
       - run: flutter pub get
       - run: flutter analyze
       - run: flutter test
-      - run: flutter build ios --no-codesign
+      - name: Install CocoaPods (AMapNavi-NO-IDFA)
+        run: |
+          cd ios
+          pod install --repo-update
+      - name: Build unsigned iOS release Runner.app
+        run: flutter build ios --release --no-codesign
+      - name: Package unsigned IPA
+        run: |
+          rm -rf build/ios/ipa-stage
+          mkdir -p build/ios/ipa-stage/Payload
+          cp -R build/ios/iphoneos/Runner.app build/ios/ipa-stage/Payload/Runner.app
+          cd build/ios/ipa-stage
+          zip -qry ../twanjia-cockpit-ios-unsigned.ipa Payload
+          ls -lh ../twanjia-cockpit-ios-unsigned.ipa
+      - name: Upload unsigned iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: twanjia-cockpit-ios-unsigned-ipa
+          path: mobile/build/ios/twanjia-cockpit-ios-unsigned.ipa
+          retention-days: 30
