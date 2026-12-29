@@ -134,7 +134,7 @@ public class CockpitNativePlugin: NSObject, FlutterPlugin, FlutterStreamHandler 
     manager.calculateDriveRoute(
       withEnd: [endPoint],
       wayPoints: nil,
-      drivingStrategy: .multipleAvoidCongestion
+      drivingStrategy: .DrivingStrategyMultipleAvoidCongestion
     )
   }
 
@@ -142,7 +142,7 @@ public class CockpitNativePlugin: NSObject, FlutterPlugin, FlutterStreamHandler 
     guard let manager = driveManager else { return }
     manager.isUseInternalTTS = !broadcastMuted
     if broadcastMuted {
-      manager.stopSpeak()
+      manager.interrupt()
     }
   }
   #endif
@@ -230,7 +230,7 @@ public class CockpitNativePlugin: NSObject, FlutterPlugin, FlutterStreamHandler 
       DispatchQueue.main.async {
         #if canImport(AMapNaviKit)
         if self.isNavigating {
-          self.driveManager?.recalculateDriveRoute(with: .multipleAvoidCongestion)
+          self.driveManager?.recalculateDriveRoute(with: .DrivingStrategyMultipleAvoidCongestion)
         } else if self.pendingDestination != nil {
           self.calculatePendingDestination()
         }
@@ -246,7 +246,7 @@ public class CockpitNativePlugin: NSObject, FlutterPlugin, FlutterStreamHandler 
           self.stopVoiceRecognitionInternal(keepActiveFlag: false)
           #if canImport(AMapNaviKit)
           if self.broadcastMuted {
-            self.driveManager?.stopSpeak()
+            self.driveManager?.interrupt()
           }
           #endif
         } else if state == "resumed", self.kwsActive {
@@ -405,7 +405,7 @@ extension CockpitNativePlugin: AMapNaviDriveManagerDelegate, AMapNaviDriveViewDe
     driveManager.detectedMode = .cameraAndSpecialRoad
   }
 
-  public func driveManagerOnArrivedDestination(_ driveManager: AMapNaviDriveManager) {
+  public func driveManager(onArrivedDestination driveManager: AMapNaviDriveManager) {
     isNavigating = false
     pendingDestination = nil
     driveManager.stopNavi()
