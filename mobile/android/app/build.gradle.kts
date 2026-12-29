@@ -50,8 +50,12 @@ android {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         manifestPlaceholders["AMAP_ANDROID_API_KEY"] = amapAndroidApiKey
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        val splitPerAbiEnabled =
+            project.findProperty("split-per-abi")?.toString()?.toBoolean() == true
+        if (!splitPerAbiEnabled) {
+            ndk {
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            }
         }
     }
 
