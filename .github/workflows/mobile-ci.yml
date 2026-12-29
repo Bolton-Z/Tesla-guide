@@ -17,6 +17,97 @@ jobs:
       - run: bun run build
       - run: bun run test
 
+  android-release-apk:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Decode Android release keystore
+        env:
+          AMAP_ANDROID_API_KEY: ${{ secrets.AMAP_ANDROID_API_KEY }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$AMAP_ANDROID_API_KEY"
+          test -n "$ANDROID_KEYSTORE_BASE64"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/twanjia-cockpit-release.jks
+          cat > mobile/android/key.properties <<EOF
+          storeFile=/tmp/twanjia-cockpit-release.jks
+          storePassword=${ANDROID_KEYSTORE_PASSWORD}
+          keyAlias=${ANDROID_KEY_ALIAS}
+          keyPassword=${ANDROID_KEY_PASSWORD}
+          EOF
+      - name: Build arm64-v8a and universal signed APKs
+        working-directory: mobile
+        env:
+          AMAP_ANDROID_API_KEY: ${{ secrets.AMAP_ANDROID_API_KEY }}
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter build apk --release --split-per-abi --target-platform android-arm64
+          flutter build apk --release
+      - name: Verify APK signature SHA1 and stage deliverables
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          APKSIGNER="$(ls -1 "$SDK_DIR"/build-tools/*/apksigner | sort -V | tail -n 1)"
+          AAPT2="$(ls -1 "$SDK_DIR"/build-tools/*/aapt2 | sort -V | tail -n 1)"
+          for APK in build/app/outputs/flutter-apk/app-arm64-v8a-release.apk build/app/outputs/flutter-apk/app-release.apk; do
+            "$APKSIGNER" verify --print-certs "$APK" | grep -iq 'df8def9d468a1aa427f84c0195fae1c51a961cf6'
+            "$AAPT2" dump xmltree "$APK" --file AndroidManifest.xml | awk '/com.amap.api.v2.apikey/{getline; if ($0 ~ /"[^"]{16,}"/) ok=1} END{exit (ok ? 0 : 1)}'
+          done
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk build/app/outputs/flutter-apk/twanjia-cockpit-v1.0.0-arm64-v8a.apk
+          cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/twanjia-cockpit-v1.0.0-universal.apk
+          ls -lh build/app/outputs/flutter-apk/twanjia-cockpit-v1.0.0-*.apk
+      - name: Upload signed APKs to Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          EXISTING_IDS="$(gh api /repos/${{ github.repository }}/releases --jq '.[] | select(.draft == true and .tag_name == "v1.0.0-cockpit") | .id')"
+          for RID in $EXISTING_IDS; do
+            gh api -X DELETE "/repos/${{ github.repository }}/releases/${RID}"
+          done
+          cat > /tmp/release-notes.md <<'EOF'
+          ## 安装包选择
+          - **twanjia-cockpit-v1.0.0-arm64-v8a.apk**（推荐）：主流 64 位安卓手机专用，体积更小、下载更快。
+          - **twanjia-cockpit-v1.0.0-universal.apk**：全架构通用包（兼容较老的 32 位安卓备用机）。
+
+          ## 签名与配置校验
+          - 包名：`com.twanjia.tesla_cockpit`
+          - 发布版签名 SHA1：`DF:8D:EF:9D:46:8A:1A:A4:27:F8:4C:01:95:FA:E1:C5:1A:96:1C:F6`
+          - 已内嵌高德导航 SDK 11.3.300 车道级 3D 导航引擎及离线优先中文语音口令联动。
+
+          > 提示：因仓库当前为 Public，此 Release 默认设为 Draft（仅你登录 GitHub 后可见下载），避免个人高德 Key 暴露给公网。
+          EOF
+          gh release create v1.0.0-cockpit \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --draft \
+            --title "特玩智驾 Android 车机导航 v1.0.0 (高德车道级)" \
+            --notes-file /tmp/release-notes.md \
+            mobile/build/app/outputs/flutter-apk/twanjia-cockpit-v1.0.0-arm64-v8a.apk \
+            mobile/build/app/outputs/flutter-apk/twanjia-cockpit-v1.0.0-universal.apk
+      - name: Upload arm64-v8a APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: twanjia-cockpit-android-arm64-apk
+          path: mobile/build/app/outputs/flutter-apk/twanjia-cockpit-v1.0.0-arm64-v8a.apk
+          retention-days: 30
+
   flutter-ios-macos-build:
     runs-on: macos-latest
     defaults:
