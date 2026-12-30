@@ -122,6 +122,8 @@ jobs:
   flutter-ios-macos-build:
     if: github.event_name != 'workflow_dispatch' || inputs.build_ios == true
     runs-on: macos-latest
+    permissions:
+      contents: write
     defaults:
       run:
         working-directory: mobile
@@ -149,6 +151,16 @@ jobs:
           pod install --repo-update
       - name: Build unsigned iOS release Runner.app
         run: flutter build ios --release --no-codesign
+      - name: Verify embedded iOS Amap Key (value redacted)
+        env:
+          HAS_IOS_KEY: ${{ secrets.AMAP_IOS_API_KEY != '' }}
+        run: |
+          set -euo pipefail
+          KEY_LEN=$(/usr/libexec/PlistBuddy -c "Print :AMapApiKey" build/ios/iphoneos/Runner.app/Info.plist 2>/dev/null | tr -d '\r\n' | wc -c | tr -d ' ')
+          echo "INFO_PLIST_AMAP_KEY_LEN=$KEY_LEN"
+          if [ "$HAS_IOS_KEY" = "true" ]; then
+            test "$KEY_LEN" -ge 16
+          fi
       - name: Package unsigned IPA
         run: |
           rm -rf build/ios/ipa-stage
@@ -156,10 +168,41 @@ jobs:
           cp -R build/ios/iphoneos/Runner.app build/ios/ipa-stage/Payload/Runner.app
           cd build/ios/ipa-stage
           zip -qry ../twanjia-cockpit-ios-unsigned.ipa Payload
-          ls -lh ../twanjia-cockpit-ios-unsigned.ipa
+          cp ../twanjia-cockpit-ios-unsigned.ipa ../twanjia-cockpit-v1.0.0-ios-unsigned.ipa
+          ls -lh ../twanjia-cockpit-ios-unsigned.ipa ../twanjia-cockpit-v1.0.0-ios-unsigned.ipa
       - name: Upload unsigned iOS IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: twanjia-cockpit-ios-unsigned-ipa
           path: mobile/build/ios/twanjia-cockpit-ios-unsigned.ipa
           retention-days: 30
+      - name: Attach iOS IPA to Draft GitHub Release
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          IPA_PATH="mobile/build/ios/twanjia-cockpit-v1.0.0-ios-unsigned.ipa"
+          ASSET_NAME="twanjia-cockpit-v1.0.0-ios-unsigned.ipa"
+          RELEASE_ID="$(gh api /repos/${{ github.repository }}/releases --jq '.[] | select(.draft == true and .tag_name == "v1.0.0-cockpit") | .id' | head -n 1)"
+          if [ -z "$RELEASE_ID" ]; then
+            gh release create v1.0.0-cockpit \
+              --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --draft \
+              --title "特玩智驾车机导航 v1.0.0 (高德车道级)" \
+              --notes "特玩智驾安装包（Android APK + iOS 未签名 IPA）。" \
+              "$IPA_PATH"
+          else
+            OLD_ASSET_ID="$(gh api "/repos/${{ github.repository }}/releases/${RELEASE_ID}/assets" --jq ".[] | select(.name == \"${ASSET_NAME}\") | .id" | head -n 1)"
+            if [ -n "$OLD_ASSET_ID" ]; then
+              gh api -X DELETE "/repos/${{ github.repository }}/releases/assets/${OLD_ASSET_ID}"
+            fi
+            curl -fsSL -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@${IPA_PATH}" \
+              "https://uploads.github.com/repos/${{ github.repository }}/releases/${RELEASE_ID}/assets?name=${ASSET_NAME}" > /dev/null
+          fi
+
