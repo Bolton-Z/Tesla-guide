@@ -21,6 +21,7 @@ import {
   verifyFirebaseIdToken,
   type VerifiedCaller,
 } from './firebase-admin.js';
+import { loadFirebaseAppletConfig } from './runtime-config.js';
 import {
   VehicleTelemetrySimulator,
   applyRemoteVehicleCommand,
@@ -44,6 +45,22 @@ import type {
 
 export { InMemoryAppDataStore };
 
+export interface FirebaseAuthSession {
+  uid: string;
+  email: string | null;
+  idToken: string;
+  refreshToken: string;
+  expiresIn: number;
+}
+
+export interface FirebaseAuthProxy {
+  signInAnonymously: () => Promise<FirebaseAuthSession>;
+  signUpWithEmail: (email: string, password: string) => Promise<FirebaseAuthSession>;
+  signInWithEmail: (email: string, password: string) => Promise<FirebaseAuthSession>;
+  exchangeCustomToken: (customToken: string) => Promise<{ idToken: string; refreshToken: string; expiresIn: number }>;
+  refreshIdToken: (refreshToken: string) => Promise<{ idToken: string; refreshToken: string; expiresIn: number }>;
+}
+
 export interface AppDependencies {
   dataStore: AppDataStore;
   nowFn?: () => number;
@@ -53,6 +70,7 @@ export interface AppDependencies {
     uid: string,
     claims: { deviceRole: DeviceRole; deviceId: string; vehicleId: string },
   ) => Promise<string>;
+  authProxy?: FirebaseAuthProxy;
 }
 
 interface VehicleRuntimeEngine {
@@ -84,6 +102,106 @@ function escapeHtml(raw: string): string {
     .replaceAll("'", '&#39;');
 }
 
+function createDefaultFirebaseAuthProxy(): FirebaseAuthProxy {
+  function getApiKey(): string {
+    return loadFirebaseAppletConfig().apiKey;
+  }
+
+  async function postIdentityToolkit(
+    endpoint: string,
+    payload: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const apiKey = getApiKey();
+    const res = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/${endpoint}?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    );
+    const data = (await res.json()) as Record<string, unknown>;
+    if (!res.ok) {
+      const errObj = data.error as { message?: string } | undefined;
+      throw new Error(errObj?.message || `FIREBASE_AUTH_HTTP_${res.status}`);
+    }
+    return data;
+  }
+
+  return {
+    async signInAnonymously() {
+      const data = await postIdentityToolkit('accounts:signUp', { returnSecureToken: true });
+      return {
+        uid: String(data.localId || ''),
+        email: (data.email as string | null) ?? null,
+        idToken: String(data.idToken || ''),
+        refreshToken: String(data.refreshToken || ''),
+        expiresIn: Number(data.expiresIn || 3600),
+      };
+    },
+    async signUpWithEmail(email: string, password: string) {
+      const data = await postIdentityToolkit('accounts:signUp', {
+        email,
+        password,
+        returnSecureToken: true,
+      });
+      return {
+        uid: String(data.localId || ''),
+        email: String(data.email || email),
+        idToken: String(data.idToken || ''),
+        refreshToken: String(data.refreshToken || ''),
+        expiresIn: Number(data.expiresIn || 3600),
+      };
+    },
+    async signInWithEmail(email: string, password: string) {
+      const data = await postIdentityToolkit('accounts:signInWithPassword', {
+        email,
+        password,
+        returnSecureToken: true,
+      });
+      return {
+        uid: String(data.localId || ''),
+        email: String(data.email || email),
+        idToken: String(data.idToken || ''),
+        refreshToken: String(data.refreshToken || ''),
+        expiresIn: Number(data.expiresIn || 3600),
+      };
+    },
+    async exchangeCustomToken(customToken: string) {
+      const data = await postIdentityToolkit('accounts:signInWithCustomToken', {
+        token: customToken,
+        returnSecureToken: true,
+      });
+      return {
+        idToken: String(data.idToken || ''),
+        refreshToken: String(data.refreshToken || ''),
+        expiresIn: Number(data.expiresIn || 3600),
+      };
+    },
+    async refreshIdToken(refreshToken: string) {
+      const apiKey = getApiKey();
+      const res = await fetch(
+        `https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: `grant_type=refresh_token&refresh_token=${encodeURIComponent(refreshToken)}`,
+        },
+      );
+      const data = (await res.json()) as Record<string, unknown>;
+      if (!res.ok) {
+        const errObj = data.error as { message?: string } | undefined;
+        throw new Error(errObj?.message || `FIREBASE_REFRESH_HTTP_${res.status}`);
+      }
+      return {
+        idToken: String(data.id_token || ''),
+        refreshToken: String(data.refresh_token || refreshToken),
+        expiresIn: Number(data.expires_in || 3600),
+      };
+    },
+  };
+}
+
 export function createServerApp(deps: AppDependencies): {
   app: Express;
   httpServer: http.Server;
@@ -92,6 +210,7 @@ export function createServerApp(deps: AppDependencies): {
   const nowFn = deps.nowFn ?? (() => Date.now());
   const verifyToken = deps.verifyToken ?? verifyFirebaseIdToken;
   const mintToken = deps.mintCustomToken ?? mintSpareCockpitCustomToken;
+  const authProxy = deps.authProxy ?? createDefaultFirebaseAuthProxy();
   const membership = new MembershipService(deps.dataStore);
   const simulator = new VehicleTelemetrySimulator();
   const appleIap = new AppleIapVerifyAdapter();
@@ -99,6 +218,7 @@ export function createServerApp(deps: AppDependencies): {
 
   const engines = new Map<string, VehicleRuntimeEngine>();
   const pairingAttemptsByIp = new Map<string, number[]>();
+  const authAttemptsByIp = new Map<string, number[]>();
 
   function getOrHydrateEngine(vehicle: VehicleRecord): VehicleRuntimeEngine {
     let eng = engines.get(vehicle.vehicleId);
@@ -307,6 +427,163 @@ export function createServerApp(deps: AppDependencies): {
     res.json({ plans: MEMBERSHIP_PLANS });
   });
 
+  function checkAuthRateLimit(req: Request, res: Response): boolean {
+    const ip = String(req.ip || req.socket.remoteAddress || 'local');
+    const nowMs = nowFn();
+    const recent = (authAttemptsByIp.get(ip) ?? []).filter((ts) => nowMs - ts < 60_000);
+    if (recent.length >= 20) {
+      res.status(429).json({ error: 'AUTH_RATE_LIMITED' });
+      return false;
+    }
+    recent.push(nowMs);
+    authAttemptsByIp.set(ip, recent);
+    return true;
+  }
+
+  async function ensureStarterVehicleForOwner(
+    uid: string,
+    email: string | null,
+    nowMs: number,
+  ): Promise<{ vehicles: VehicleRecord[]; entitlement: Awaited<ReturnType<MembershipService['evaluateEntitlement']>> }> {
+    const profile = await deps.dataStore.getOrCreateUserProfile(uid, email, null);
+    let vehicles = await deps.dataStore.listVehiclesByOwner(uid);
+    if (vehicles.length === 0) {
+      const vin = 'LRW3E7FA9PC680001';
+      const ownerHash = crypto
+        .createHash('sha256')
+        .update(`${uid}:${vin}`)
+        .digest('hex')
+        .slice(0, 10);
+      const vehicleId = `veh_${vin.slice(-6).toLowerCase()}_${ownerHash}`;
+      const trialResult = await membership.activateTrialOnFirstBind(uid, vehicleId, nowMs);
+      let vehicle: VehicleRecord = {
+        vehicleId,
+        ownerId: uid,
+        vin,
+        displayName: '我的 Model Y',
+        modelName: 'Model Y',
+        region: 'cn',
+        coordMode: 'auto_wgs84',
+        virtualKeyPaired: false,
+        telemetryStreamEnabled: trialResult.telemetryStreamEnabled,
+        teslaAuthorized: false,
+        originalPackKwh: 66.0,
+        latestTick: null,
+        activeNav: null,
+        updatedAt: nowMs,
+      };
+      const initialTick = createInitialVehicleTick(vehicle, nowMs);
+      vehicle = await ingestTickForVehicle(vehicle, initialTick, profile.tariff);
+      vehicles = [vehicle];
+    }
+    const entitlement = await membership.evaluateEntitlement(uid, nowMs);
+    return { vehicles, entitlement };
+  }
+
+  // Mobile-friendly Firebase Auth proxy endpoints (work in Mainland China without direct googleapis.com access)
+  app.post(
+    '/api/auth/quick-start',
+    asyncRoute(async (req, res) => {
+      if (!checkAuthRateLimit(req, res)) return;
+      try {
+        const session = await authProxy.signInAnonymously();
+        const nowMs = nowFn();
+        const { vehicles, entitlement } = await ensureStarterVehicleForOwner(
+          session.uid,
+          session.email,
+          nowMs,
+        );
+        res.json({
+          ...session,
+          vehicles,
+          entitlement,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'QUICK_START_FAILED';
+        res.status(400).json({ error: msg });
+      }
+    }),
+  );
+
+  app.post(
+    '/api/auth/email-signup',
+    asyncRoute(async (req, res) => {
+      if (!checkAuthRateLimit(req, res)) return;
+      const email = String(req.body?.email ?? '').trim().toLowerCase();
+      const password = String(req.body?.password ?? '');
+      if (!email || !email.includes('@') || password.length < 6) {
+        res.status(400).json({ error: 'INVALID_EMAIL_OR_PASSWORD' });
+        return;
+      }
+      try {
+        const session = await authProxy.signUpWithEmail(email, password);
+        const nowMs = nowFn();
+        const { vehicles, entitlement } = await ensureStarterVehicleForOwner(
+          session.uid,
+          session.email,
+          nowMs,
+        );
+        res.json({
+          ...session,
+          vehicles,
+          entitlement,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'EMAIL_SIGNUP_FAILED';
+        res.status(400).json({ error: msg });
+      }
+    }),
+  );
+
+  app.post(
+    '/api/auth/email-signin',
+    asyncRoute(async (req, res) => {
+      if (!checkAuthRateLimit(req, res)) return;
+      const email = String(req.body?.email ?? '').trim().toLowerCase();
+      const password = String(req.body?.password ?? '');
+      if (!email || !email.includes('@') || password.length < 6) {
+        res.status(400).json({ error: 'INVALID_EMAIL_OR_PASSWORD' });
+        return;
+      }
+      try {
+        const session = await authProxy.signInWithEmail(email, password);
+        const nowMs = nowFn();
+        const { vehicles, entitlement } = await ensureStarterVehicleForOwner(
+          session.uid,
+          session.email,
+          nowMs,
+        );
+        res.json({
+          ...session,
+          vehicles,
+          entitlement,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'EMAIL_SIGNIN_FAILED';
+        res.status(401).json({ error: msg });
+      }
+    }),
+  );
+
+  app.post(
+    '/api/auth/refresh',
+    asyncRoute(async (req, res) => {
+      if (!checkAuthRateLimit(req, res)) return;
+      const refreshToken = String(req.body?.refreshToken ?? '').trim();
+      if (!refreshToken) {
+        res.status(400).json({ error: 'MISSING_REFRESH_TOKEN' });
+        return;
+      }
+      try {
+        const refreshed = await authProxy.refreshIdToken(refreshToken);
+        res.json(refreshed);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'TOKEN_REFRESH_FAILED';
+        res.status(401).json({ error: msg });
+      }
+    }),
+  );
+
   // Unauthenticated pairing code claim endpoint for dedicated car spare phone (IP rate-limited)
   app.post(
     '/api/pairing/claim',
@@ -330,8 +607,24 @@ export function createServerApp(deps: AppDependencies): {
           deviceId,
           vehicleId: claimed.vehicleId,
         });
+        let idToken: string | undefined;
+        let refreshToken: string | undefined;
+        const looksLikeJwt = customToken.split('.').length === 3;
+        if (deps.authProxy || looksLikeJwt) {
+          try {
+            const exchanged = await authProxy.exchangeCustomToken(customToken);
+            if (exchanged.idToken) {
+              idToken = exchanged.idToken;
+              refreshToken = exchanged.refreshToken;
+            }
+          } catch {
+            // Keep customToken response so clients with direct exchange fallback still work
+          }
+        }
         res.json({
           customToken,
+          ...(idToken ? { idToken } : {}),
+          ...(refreshToken ? { refreshToken } : {}),
           ownerId: claimed.ownerId,
           vehicleId: claimed.vehicleId,
           deviceRole: 'spare_cockpit',

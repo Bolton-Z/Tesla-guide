@@ -1,5 +1,7 @@
 import AVFoundation
+import CoreBluetooth
 import Flutter
+import MapKit
 import Speech
 import UIKit
 #if canImport(AMapFoundationKit)
@@ -43,6 +45,7 @@ public class CockpitNativePlugin: NSObject, FlutterPlugin, FlutterStreamHandler 
   private var lastEmittedPhrase = ""
   private var lastEmittedAt: TimeInterval = 0
 
+  private let bluetoothManager = CockpitIosBluetoothManager()
   private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
   private let audioEngine = AVAudioEngine()
   private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -66,6 +69,12 @@ public class CockpitNativePlugin: NSObject, FlutterPlugin, FlutterStreamHandler 
 
     let kwsChannel = FlutterMethodChannel(name: "com.twanjia.teslacockpit/sherpa_kws", binaryMessenger: messenger)
     registrar.addMethodCallDelegate(instance, channel: kwsChannel)
+
+    let btChannel = FlutterMethodChannel(name: "com.twanjia.teslacockpit/bluetooth", binaryMessenger: messenger)
+    btChannel.setMethodCallHandler(instance.bluetoothManager.handle)
+
+    let btStreamChannel = FlutterEventChannel(name: "com.twanjia.teslacockpit/bluetooth_stream", binaryMessenger: messenger)
+    btStreamChannel.setStreamHandler(instance.bluetoothManager)
 
     let streamChannel = FlutterEventChannel(name: "com.twanjia.teslacockpit/sherpa_kws_stream", binaryMessenger: messenger)
     streamChannel.setStreamHandler(instance)
@@ -176,6 +185,36 @@ public class CockpitNativePlugin: NSObject, FlutterPlugin, FlutterStreamHandler 
         }
       }
       result(true)
+
+    case "searchDestination":
+      let args = call.arguments as? [String: Any]
+      let keyword = ((args?["keyword"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      if keyword.isEmpty {
+        result([])
+        return
+      }
+      let request = MKLocalSearch.Request()
+      request.naturalLanguageQuery = keyword
+      let search = MKLocalSearch(request: request)
+      search.start { response, _ in
+        var items: [[String: Any]] = []
+        if let mapItems = response?.mapItems {
+          for item in mapItems.prefix(10) {
+            let coord = item.placemark.coordinate
+            let address = item.placemark.title ?? item.placemark.locality ?? ""
+            items.append([
+              "name": item.name ?? keyword,
+              "address": address,
+              "district": item.placemark.locality ?? "",
+              "lat": coord.latitude,
+              "lng": coord.longitude,
+            ])
+          }
+        }
+        DispatchQueue.main.async {
+          result(items)
+        }
+      }
 
     case "startLaneNavigation":
       if let args = call.arguments as? [String: Any],
@@ -483,3 +522,211 @@ class AmapLaneNaviIosPlatformView: NSObject, FlutterPlatformView {
     return containerView
   }
 }
+
+class CockpitIosBluetoothManager: NSObject, FlutterStreamHandler, CBCentralManagerDelegate {
+  private static let keyBoundAddr = "flutter.bound_car_bt_address"
+  private static let keyBoundName = "flutter.bound_car_bt_name"
+
+  private var central: CBCentralManager?
+  private var eventSink: FlutterEventSink?
+  private var scanning = false
+  private var discoveredPeripherals: [String: CBPeripheral] = [:]
+  private var discoveredMeta: [String: [String: Any]] = [:]
+  private var activePeripheral: CBPeripheral?
+
+  private func ensureCentral() -> CBCentralManager {
+    if let existing = central {
+      return existing
+    }
+    let mgr = CBCentralManager(delegate: self, queue: nil)
+    central = mgr
+    return mgr
+  }
+
+  private static func isTeslaLikely(_ name: String) -> Bool {
+    let lower = name.lowercased()
+    return lower.contains("tesla") || lower.contains("model y") || lower.contains("model 3") ||
+      lower.contains("model s") || lower.contains("model x")
+  }
+
+  func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+    self.eventSink = events
+    _ = ensureCentral()
+    emitState()
+    return nil
+  }
+
+  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    self.eventSink = nil
+    return nil
+  }
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "getBluetoothState":
+      _ = ensureCentral()
+      result(buildStateSnapshot())
+
+    case "requestPermissions":
+      _ = ensureCentral()
+      result(true)
+
+    case "startScan":
+      let mgr = ensureCentral()
+      guard mgr.state == .poweredOn else {
+        result(["ok": false, "needsEnable": true, "message": "请先在 iPhone 控制中心或设置中开启蓝牙并允许权限"])
+        return
+      }
+      discoveredPeripherals.removeAll()
+      discoveredMeta.removeAll()
+      scanning = true
+      mgr.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+      DispatchQueue.main.asyncAfter(deadline: .now() + 12.0) { [weak self] in
+        self?.stopScanInternal()
+      }
+      emitState()
+      result(["ok": true, "message": "正在扫描附近蓝牙与特斯拉车机…"])
+
+    case "stopScan":
+      stopScanInternal()
+      result(true)
+
+    case "connectDevice":
+      let args = call.arguments as? [String: Any]
+      let address = (args?["address"] as? String) ?? ""
+      let name = (args?["name"] as? String) ?? "特斯拉车机"
+      UserDefaults.standard.set(address, forKey: Self.keyBoundAddr)
+      UserDefaults.standard.set(name, forKey: Self.keyBoundName)
+      stopScanInternal()
+      if let peripheral = discoveredPeripherals[address] {
+        activePeripheral = peripheral
+        ensureCentral().connect(peripheral, options: nil)
+        emitState()
+        result(["ok": true, "status": "connecting", "message": "已绑定并正在连接 \(name)"])
+      } else {
+        emitState()
+        result(["ok": true, "status": "connecting", "message": "已绑定 \(name)，若需音频通话连接请在系统蓝牙点选一次"])
+      }
+
+    case "unbindDevice":
+      UserDefaults.standard.removeObject(forKey: Self.keyBoundAddr)
+      UserDefaults.standard.removeObject(forKey: Self.keyBoundName)
+      if let p = activePeripheral {
+        central?.cancelPeripheralConnection(p)
+        activePeripheral = nil
+      }
+      emitState()
+      result(true)
+
+    case "openBluetoothSettings":
+      if let url = URL(string: UIApplication.openSettingsURLString) {
+        DispatchQueue.main.async {
+          UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        }
+      }
+      result(true)
+
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func stopScanInternal() {
+    if !scanning { return }
+    scanning = false
+    central?.stopScan()
+    emitState()
+  }
+
+  private func buildStateSnapshot() -> [String: Any] {
+    let boundAddr = UserDefaults.standard.string(forKey: Self.keyBoundAddr)
+    let boundName = UserDefaults.standard.string(forKey: Self.keyBoundName)
+    let state = central?.state ?? .unknown
+    let enabled = state == .poweredOn
+    let permOk = state != .unauthorized
+
+    var connectedAudioName: String?
+    for output in AVAudioSession.sharedInstance().currentRoute.outputs {
+      if output.portType == .bluetoothHFP || output.portType == .bluetoothA2DP || output.portType == .bluetoothLE {
+        connectedAudioName = output.portName
+        break
+      }
+    }
+
+    let bleConnected = activePeripheral?.state == .connected
+    let audioMatchesBound = connectedAudioName != nil &&
+      (boundName == nil || connectedAudioName == boundName || Self.isTeslaLikely(connectedAudioName!))
+    let isConnected = bleConnected || audioMatchesBound
+
+    var pairedDevices: [[String: Any]] = []
+    if let audioName = connectedAudioName {
+      pairedDevices.append([
+        "name": audioName,
+        "address": audioName,
+        "bonded": true,
+        "connected": true,
+        "isTeslaLikely": Self.isTeslaLikely(audioName),
+        "rssi": 0,
+      ])
+    }
+
+    return [
+      "supported": state != .unsupported,
+      "enabled": enabled,
+      "permissionGranted": permOk,
+      "scanning": scanning,
+      "boundAddress": boundAddr ?? NSNull(),
+      "boundName": (boundName ?? connectedAudioName) ?? NSNull(),
+      "connected": isConnected,
+      "activeConnectedName": (activePeripheral?.name ?? connectedAudioName) ?? NSNull(),
+      "activeConnectedAddress": (activePeripheral?.identifier.uuidString ?? connectedAudioName) ?? NSNull(),
+      "pairedDevices": pairedDevices,
+      "discoveredDevices": Array(discoveredMeta.values),
+    ]
+  }
+
+  private func emitState() {
+    let snap = buildStateSnapshot()
+    DispatchQueue.main.async {
+      self.eventSink?(["type": "state", "state": snap])
+    }
+  }
+
+  func centralManagerDidUpdateState(_ central: CBCentralManager) {
+    emitState()
+  }
+
+  func centralManager(
+    _ central: CBCentralManager,
+    didDiscover peripheral: CBPeripheral,
+    advertisementData: [String: Any],
+    rssi RSSI: NSNumber
+  ) {
+    let name = peripheral.name ?? (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? ""
+    if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
+    let id = peripheral.identifier.uuidString
+    discoveredPeripherals[id] = peripheral
+    let entry: [String: Any] = [
+      "name": name,
+      "address": id,
+      "bonded": false,
+      "connected": peripheral.state == .connected,
+      "isTeslaLikely": Self.isTeslaLikely(name),
+      "rssi": RSSI.intValue,
+    ]
+    discoveredMeta[id] = entry
+    DispatchQueue.main.async {
+      self.eventSink?(["type": "deviceFound", "device": entry])
+    }
+  }
+
+  func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+    activePeripheral = peripheral
+    emitState()
+  }
+
+  func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+    emitState()
+  }
+}
+

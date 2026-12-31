@@ -59,6 +59,50 @@ class VehicleHomeTab extends StatelessWidget {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
+        if (!controller.isSignedIn) ...[
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: const Color(0x26F59E0B),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: const Color(0x55F59E0B)),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.cloud_off, color: Color(0xFFFCD34D), size: 18),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    '云端未连接，控车前请先一键连接云端',
+                    style: TextStyle(color: Color(0xFFFDE68A), fontSize: 12),
+                  ),
+                ),
+                TextButton(
+                  onPressed: controller.isAuthBusy
+                      ? null
+                      : () async {
+                          try {
+                            await controller.quickStartSignIn();
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(content: Text('云端连接成功，可开始远程控车')),
+                              );
+                            }
+                          } catch (e) {
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(content: Text('云端连接失败: $e')),
+                              );
+                            }
+                          }
+                        },
+                  child: Text(controller.isAuthBusy ? '连接中...' : '一键连接'),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
         Container(
           padding: const EdgeInsets.all(18),
           decoration: BoxDecoration(

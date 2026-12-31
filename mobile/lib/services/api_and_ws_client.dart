@@ -63,8 +63,99 @@ class CockpitApiClient {
     return (idToken: idToken, refreshToken: nextRefreshToken);
   }
 
+  MobileAuthSession _parseAuthSession(Map<String, dynamic> body) {
+    final idToken = (body['idToken'] as String?) ?? '';
+    final nextRefresh = body['refreshToken'] as String?;
+    if (idToken.isEmpty) {
+      throw Exception('AUTH_MISSING_ID_TOKEN');
+    }
+    authToken = idToken;
+    if (nextRefresh != null && nextRefresh.isNotEmpty) {
+      refreshToken = nextRefresh;
+    }
+    final rawVehicles = body['vehicles'] as List<dynamic>? ?? const [];
+    final vehicles = rawVehicles
+        .whereType<Map<String, dynamic>>()
+        .map(VehicleSummary.fromJson)
+        .toList();
+    final entMap = body['entitlement'] as Map<String, dynamic>?;
+    return MobileAuthSession(
+      uid: (body['uid'] as String?) ?? '',
+      email: body['email'] as String?,
+      idToken: idToken,
+      refreshToken: nextRefresh,
+      vehicles: vehicles,
+      entitlement: entMap != null ? EntitlementState.fromJson(entMap) : null,
+    );
+  }
+
+  Future<MobileAuthSession> quickStartSignIn() async {
+    final res = await _http.post(
+      Uri.parse('$baseUrl/api/auth/quick-start'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({}),
+    );
+    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) {
+      throw Exception(body['error'] ?? 'QUICK_START_FAILED:${res.statusCode}');
+    }
+    return _parseAuthSession(body);
+  }
+
+  Future<MobileAuthSession> signUpWithEmail({
+    required String email,
+    required String password,
+  }) async {
+    final res = await _http.post(
+      Uri.parse('$baseUrl/api/auth/email-signup'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({'email': email.trim(), 'password': password}),
+    );
+    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) {
+      throw Exception(body['error'] ?? 'EMAIL_SIGNUP_FAILED:${res.statusCode}');
+    }
+    return _parseAuthSession(body);
+  }
+
+  Future<MobileAuthSession> signInWithEmail({
+    required String email,
+    required String password,
+  }) async {
+    final res = await _http.post(
+      Uri.parse('$baseUrl/api/auth/email-signin'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({'email': email.trim(), 'password': password}),
+    );
+    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) {
+      throw Exception(body['error'] ?? 'EMAIL_SIGNIN_FAILED:${res.statusCode}');
+    }
+    return _parseAuthSession(body);
+  }
+
   Future<String?> refreshIdToken() async {
     if (refreshToken == null || refreshToken!.isEmpty) return authToken;
+    try {
+      final res = await _http.post(
+        Uri.parse('$baseUrl/api/auth/refresh'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'refreshToken': refreshToken}),
+      );
+      if (res.statusCode == 200) {
+        final body = jsonDecode(res.body) as Map<String, dynamic>;
+        final nextId = body['idToken'] as String?;
+        final nextRefresh = body['refreshToken'] as String?;
+        if (nextId != null && nextId.isNotEmpty) {
+          authToken = nextId;
+        }
+        if (nextRefresh != null && nextRefresh.isNotEmpty) {
+          refreshToken = nextRefresh;
+        }
+        return authToken;
+      }
+    } catch (_) {}
+
     final res = await _http.post(
       Uri.parse('https://securetoken.googleapis.com/v1/token?key=$firebaseApiKey'),
       headers: {'Content-Type': 'application/x-www-form-urlencoded'},
@@ -100,6 +191,8 @@ class CockpitApiClient {
       customToken: body['customToken'] as String,
       ownerId: body['ownerId'] as String,
       vehicleId: body['vehicleId'] as String,
+      idToken: body['idToken'] as String?,
+      refreshToken: body['refreshToken'] as String?,
     );
   }
 

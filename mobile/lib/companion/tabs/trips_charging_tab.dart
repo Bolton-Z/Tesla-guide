@@ -35,11 +35,19 @@ class _TripsChargingTabState extends State<TripsChargingTab> {
     final peak = double.tryParse(_peakCtrl.text) ?? 1.08;
     final flat = double.tryParse(_flatCtrl.text) ?? 0.68;
     final valley = double.tryParse(_valleyCtrl.text) ?? 0.32;
-    await widget.controller.saveTariffSettings(peak: peak, flat: flat, valley: valley);
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('分时电价配置已保存')),
-      );
+    try {
+      await widget.controller.saveTariffSettings(peak: peak, flat: flat, valley: valley);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('分时电价配置已保存')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('保存分时电价失败: $e')),
+        );
+      }
     }
   }
 

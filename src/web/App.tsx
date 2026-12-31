@@ -24,7 +24,7 @@ import type {
   WsServerFrame,
 } from '../shared/types.js';
 
-type ManagerTab = 'vehicle' | 'trips' | 'battery' | 'profile';
+type ManagerTab = 'vehicle' | 'trips' | 'profile';
 
 const DEMO_VEHICLE_PREVIEW = {
   displayName: 'Model Y 长续航全轮驱动',
@@ -854,51 +854,6 @@ export function App(): React.ReactElement {
         </div>
       )}
 
-      {tab === 'battery' && (
-        <section className="card">
-          <div className="card-header">
-            <span className="card-title">电池健康度 (SOH) 与衰减趋势</span>
-            <span className="badge">{latestSoh ? `健康度 ${latestSoh.sohPercent}%` : '预估健康度 97.5%'}</span>
-          </div>
-          <div className="stat-row">
-            <div className="stat-box">
-              <div className="stat-label">当前满电可用容量</div>
-              <div className="stat-val">{latestSoh?.nominalFullPackKwh ?? 64.35} kWh</div>
-            </div>
-            <div className="stat-box">
-              <div className="stat-label">新车出厂标称容量</div>
-              <div className="stat-val">{latestSoh?.originalPackKwh ?? 66.0} kWh</div>
-            </div>
-            <div className="stat-box">
-              <div className="stat-label">累计等效充放循环</div>
-              <div className="stat-val">{latestSoh?.equivalentCycles ?? 47.3} 次</div>
-            </div>
-          </div>
-          <div style={{ marginTop: 18 }}>
-            <svg viewBox="0 0 600 140" style={{ width: '100%', height: 140, background: 'rgba(255,255,255,0.02)', borderRadius: 12 }}>
-              <line x1="30" y1="25" x2="570" y2="25" stroke="rgba(255,255,255,0.08)" />
-              <line x1="30" y1="115" x2="570" y2="115" stroke="rgba(255,255,255,0.08)" />
-              <polyline
-                fill="none"
-                stroke="#10b981"
-                strokeWidth="3"
-                points={
-                  sohList.length > 1
-                    ? sohList
-                        .map((s, idx) => {
-                          const x = 40 + (idx / (sohList.length - 1)) * 520;
-                          const y = 120 - ((s.sohPercent - 85) / 15) * 90;
-                          return `${x},${Math.max(20, Math.min(120, y))}`;
-                        })
-                        .join(' ')
-                    : '40,32 220,38 410,43 560,46'
-                }
-              />
-            </svg>
-          </div>
-        </section>
-      )}
-
       {tab === 'profile' && (
         <div className="grid-2">
           <section className="card">
@@ -1028,9 +983,6 @@ export function App(): React.ReactElement {
         </button>
         <button className={`tab-btn ${tab === 'trips' ? 'active' : ''}`} onClick={() => setTab('trips')}>
           行程与充电
-        </button>
-        <button className={`tab-btn ${tab === 'battery' ? 'active' : ''}`} onClick={() => setTab('battery')}>
-          电池健康
         </button>
         <button className={`tab-btn ${tab === 'profile' ? 'active' : ''}`} onClick={() => setTab('profile')}>
           配对与 VIP

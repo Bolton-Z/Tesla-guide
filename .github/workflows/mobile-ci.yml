@@ -88,14 +88,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          EXISTING_IDS="$(gh api /repos/${{ github.repository }}/releases --jq '.[] | select(.draft == true and .tag_name == "v1.0.0-cockpit") | .id')"
-          for RID in $EXISTING_IDS; do
-            gh api -X DELETE "/repos/${{ github.repository }}/releases/${RID}"
-          done
           cat > /tmp/release-notes.md <<'EOF'
           ## 安装包选择
           - **twanjia-cockpit-v1.0.0-arm64-v8a.apk**（推荐）：主流 64 位安卓手机专用，体积更小、下载更快。
           - **twanjia-cockpit-v1.0.0-universal.apk**：全架构通用包（兼容较老的 32 位安卓备用机）。
+          - **twanjia-cockpit-v1.0.0-ios-unsigned.ipa**：iOS 未签名安装包（需配合 AltStore / SideStore / Sideloadly / 爱思助手签名安装）。
+
+          ## 本次核心升级
+          - **导航核心化**：底部首屏默认直达「导航」中心，支持高德 POI 目的地搜索、一键全屏车道级导航与全屏快捷浮窗。
+          - **真机蓝牙直连修复**：新增原生 Android Classic + BLE / iOS CoreBluetooth 蓝牙扫描、配对、重连与自动唤醒绑定车辆。
+          - **国内直连免梯子云端账号**：自动无感初始化 15 天试用会话，也支持邮箱登录/注册、远程控车、分时电价与备用机配对码。
+          - **界面精简**：已移除「电池健康」页，聚焦核心车机导航与常用控车功能。
 
           ## 签名与配置校验
           - 包名：`com.twanjia.tesla_cockpit`
@@ -104,14 +107,37 @@ jobs:
 
           > 提示：因仓库当前为 Public，此 Release 默认设为 Draft（仅你登录 GitHub 后可见下载），避免个人高德 Key 暴露给公网。
           EOF
-          gh release create v1.0.0-cockpit \
-            --repo "${{ github.repository }}" \
-            --target "${{ github.sha }}" \
-            --draft \
-            --title "特玩智驾 Android 车机导航 v1.0.0 (高德车道级)" \
-            --notes-file /tmp/release-notes.md \
-            mobile/build/app/outputs/flutter-apk/twanjia-cockpit-v1.0.0-arm64-v8a.apk \
-            mobile/build/app/outputs/flutter-apk/twanjia-cockpit-v1.0.0-universal.apk
+          RELEASE_ID="$(gh api /repos/${{ github.repository }}/releases --jq '.[] | select(.draft == true and .tag_name == "v1.0.0-cockpit") | .id' | head -n 1)"
+          if [ -z "$RELEASE_ID" ]; then
+            gh release create v1.0.0-cockpit \
+              --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --draft \
+              --title "特玩智驾车机导航 v1.0.0 (高德车道级)" \
+              --notes-file /tmp/release-notes.md \
+              mobile/build/app/outputs/flutter-apk/twanjia-cockpit-v1.0.0-arm64-v8a.apk \
+              mobile/build/app/outputs/flutter-apk/twanjia-cockpit-v1.0.0-universal.apk
+          else
+            gh api -X PATCH "/repos/${{ github.repository }}/releases/${RELEASE_ID}" \
+              -f name="特玩智驾车机导航 v1.0.0 (高德车道级)" \
+              -f target_commitish="${{ github.sha }}" \
+              -F body=@/tmp/release-notes.md > /dev/null
+            for FILE in \
+              mobile/build/app/outputs/flutter-apk/twanjia-cockpit-v1.0.0-arm64-v8a.apk \
+              mobile/build/app/outputs/flutter-apk/twanjia-cockpit-v1.0.0-universal.apk; do
+              ASSET_NAME="$(basename "$FILE")"
+              OLD_ASSET_ID="$(gh api "/repos/${{ github.repository }}/releases/${RELEASE_ID}/assets" --jq ".[] | select(.name == \"${ASSET_NAME}\") | .id" | head -n 1)"
+              if [ -n "$OLD_ASSET_ID" ]; then
+                gh api -X DELETE "/repos/${{ github.repository }}/releases/assets/${OLD_ASSET_ID}"
+              fi
+              curl -fsSL -X POST \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                -H "Content-Type: application/vnd.android.package-archive" \
+                --data-binary "@${FILE}" \
+                "https://uploads.github.com/repos/${{ github.repository }}/releases/${RELEASE_ID}/assets?name=${ASSET_NAME}" > /dev/null
+            done
+          fi
       - name: Upload arm64-v8a APK workflow artifact
         uses: actions/upload-artifact@v4
         with:

@@ -40,6 +40,9 @@ import com.amap.api.navi.model.AMapCalcRouteResult
 import com.amap.api.navi.model.NaviLatLng
 import com.amap.api.navi.model.NaviPoi
 import com.amap.api.services.core.ServiceSettings
+import com.amap.api.services.help.Inputtips
+import com.amap.api.services.help.InputtipsQuery
+import com.amap.api.services.help.Tip
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
@@ -50,9 +53,10 @@ import io.flutter.plugin.platform.PlatformViewFactory
 
 /**
  * Native Android Cockpit bridge wiring:
- * 1. Full-screen Amap Lane-Level AMapNaviView + AMapNavi (`com.twanjia.teslacockpit/amap_navi_view` & `amap_navi`).
- * 2. Dedicated spare-phone screen wake (`WakeLock` + `setTurnScreenOn` + `setShowWhenLocked`) & system screen-off (`DevicePolicyManager.lockNow()`).
- * 3. Hardened offline-preferred Chinese voice command recognition via Android SpeechRecognizer with partial-result keyword matching & dedupe.
+ * 1. Full-screen Amap Lane-Level AMapNaviView + AMapNavi + Inputtips POI search (`com.twanjia.teslacockpit/amap_navi_view` & `amap_navi`).
+ * 2. Real Android Bluetooth car scanning, pairing, reconnect & live state (`com.twanjia.teslacockpit/bluetooth` & `bluetooth_stream`).
+ * 3. Dedicated spare-phone screen wake (`WakeLock` + `setTurnScreenOn` + `setShowWhenLocked`) & system screen-off (`DevicePolicyManager.lockNow()`).
+ * 4. Hardened offline-preferred Chinese voice command recognition via Android SpeechRecognizer with partial-result keyword matching & dedupe.
  */
 class CockpitNativePlugin(private val activity: Activity) : MethodChannel.MethodCallHandler {
     private data class PendingDestination(
@@ -62,6 +66,7 @@ class CockpitNativePlugin(private val activity: Activity) : MethodChannel.Method
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val bluetoothManager = CockpitBluetoothManager(activity)
     private var kwsEventSink: EventChannel.EventSink? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var speechRecognizer: SpeechRecognizer? = null
@@ -175,6 +180,11 @@ class CockpitNativePlugin(private val activity: Activity) : MethodChannel.Method
                 .setMethodCallHandler(plugin)
             MethodChannel(messenger, "com.twanjia.teslacockpit/sherpa_kws")
                 .setMethodCallHandler(plugin)
+            MethodChannel(messenger, "com.twanjia.teslacockpit/bluetooth")
+                .setMethodCallHandler(plugin.bluetoothManager)
+
+            val btStreamChannel = EventChannel(messenger, "com.twanjia.teslacockpit/bluetooth_stream")
+            plugin.bluetoothManager.attachStreamHandler(btStreamChannel)
 
             EventChannel(messenger, "com.twanjia.teslacockpit/sherpa_kws_stream")
                 .setStreamHandler(object : EventChannel.StreamHandler {
@@ -229,6 +239,11 @@ class CockpitNativePlugin(private val activity: Activity) : MethodChannel.Method
         ) {
             needed.add(Manifest.permission.BLUETOOTH_CONNECT)
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            activity.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.BLUETOOTH_SCAN)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -246,6 +261,7 @@ class CockpitNativePlugin(private val activity: Activity) : MethodChannel.Method
         permissions: Array<out String>,
         grantResults: IntArray,
     ) {
+        bluetoothManager.onRequestPermissionsResult(requestCode)
         if (requestCode != REQ_COCKPIT_PERMISSIONS) return
         var audioGranted = false
         var locationGranted = false
@@ -368,6 +384,7 @@ class CockpitNativePlugin(private val activity: Activity) : MethodChannel.Method
     }
 
     fun onHostDestroy() {
+        bluetoothManager.dispose()
         stopOfflineSpeechLoop()
         wakeLock?.let {
             if (it.isHeld) {
@@ -423,11 +440,57 @@ class CockpitNativePlugin(private val activity: Activity) : MethodChannel.Method
                     val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uriStr)).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
-                    if (intent.resolveActivity(activity.packageManager) != null) {
+                    try {
                         activity.startActivity(intent)
+                        result.success(true)
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "openExternalUri failed for $uriStr: ${e.message}")
+                        result.success(false)
                     }
+                } else {
+                    result.success(false)
                 }
-                result.success(true)
+            }
+            "searchDestination" -> {
+                val keyword = (call.argument<String>("keyword") ?: "").trim()
+                val city = (call.argument<String>("city") ?: "").trim()
+                if (keyword.isEmpty()) {
+                    result.success(emptyList<Map<String, Any>>())
+                    return
+                }
+                ensureAmapPrivacyCompliance(activity)
+                try {
+                    val query = InputtipsQuery(keyword, city)
+                    val inputtips = Inputtips(activity.applicationContext, query)
+                    var replied = false
+                    inputtips.setInputtipsListener { tipList: List<Tip>?, rCode: Int ->
+                        if (replied) return@setInputtipsListener
+                        replied = true
+                        val items = mutableListOf<Map<String, Any>>()
+                        if (rCode == 1000 && tipList != null) {
+                            for (tip in tipList) {
+                                val pt = tip.point ?: continue
+                                items.add(
+                                    mapOf(
+                                        "name" to (tip.name ?: keyword),
+                                        "address" to (tip.address ?: tip.district ?: ""),
+                                        "district" to (tip.district ?: ""),
+                                        "lat" to pt.latitude,
+                                        "lng" to pt.longitude,
+                                    ),
+                                )
+                                if (items.size >= 10) break
+                            }
+                        }
+                        activity.runOnUiThread {
+                            result.success(items)
+                        }
+                    }
+                    inputtips.requestInputtipsAsyn()
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Amap Inputtips search failed: ${e.message}")
+                    result.success(emptyList<Map<String, Any>>())
+                }
             }
             "startOfflineKws" -> {
                 startOfflineSpeechLoop()

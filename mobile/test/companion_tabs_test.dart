@@ -41,7 +41,7 @@ class RecordingCompanionApiClient extends CockpitApiClient {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  testWidgets('CompanionShell isolates 4 tabs, dispatches remote controls, edits tariffs, generates 6-digit pairing code, and shows 15-day trial', (tester) async {
+  testWidgets('CompanionShell puts Navigation first, removes Battery Health, and verifies Vehicle/Trips/Profile tabs', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();
     final api = RecordingCompanionApiClient();
@@ -53,29 +53,41 @@ void main() {
       ),
     );
 
-    // Tab 1: 爱车 (Vehicle & Remote Controls & 24h Timeline)
+    // Battery Health tab is completely removed
+    expect(find.text('电池健康'), findsNothing);
+
+    // Tab 1 (Default): 导航 (Navigation Hub & Bluetooth direct connect)
+    expect(find.text('立即进入全屏车道级导航'), findsOneWidget);
+    expect(find.text('扫描并连接车辆蓝牙'), findsOneWidget);
+
+    // Tab 2: 爱车 (Vehicle & Remote Controls & 24h Timeline)
+    await tester.tap(find.text('爱车'));
+    await tester.pumpAndSettle();
     expect(find.textContaining('428 km'), findsOneWidget);
+    await tester.scrollUntilVisible(find.textContaining('一键温暖'), 200);
     expect(find.textContaining('一键温暖'), findsOneWidget);
     await tester.tap(find.textContaining('一键温暖'));
     await tester.pumpAndSettle();
     expect(api.dispatchedCommands, contains('climate_warm'));
 
-    // Tab 2: 行程与充电 (Trips, Regen & Peak/Valley Tariffs)
+    // Tab 3: 行程与充电 (Trips, Regen & Peak/Valley Tariffs)
     await tester.tap(find.text('行程与充电'));
     await tester.pumpAndSettle();
     expect(find.textContaining('深圳湾万象城'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('保存分时电价'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.tap(find.text('保存分时电价'));
     await tester.pumpAndSettle();
     expect(api.savedPeak, closeTo(1.08, 0.01));
 
-    // Tab 3: 电池健康 (Battery SOH %)
-    await tester.tap(find.text('电池健康'));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('97.5%'), findsOneWidget);
-    expect(find.textContaining('64.35 kWh'), findsOneWidget);
-
-    // Tab 4: 我的 (6-digit Spare-Phone Pairing & 15-Day Trial / VIP)
+    // Tab 4: 我的 (Cloud Auth, 6-digit Spare-Phone Pairing & 15-Day Trial / VIP)
     await tester.tap(find.text('我的'));
+    await tester.pumpAndSettle();
+    expect(find.text('云端账号与同步会话'), findsOneWidget);
+    await tester.ensureVisible(find.text('生成 6 位配对码'));
     await tester.pumpAndSettle();
     expect(find.textContaining('15 天'), findsWidgets);
     await tester.tap(find.text('生成 6 位配对码'));

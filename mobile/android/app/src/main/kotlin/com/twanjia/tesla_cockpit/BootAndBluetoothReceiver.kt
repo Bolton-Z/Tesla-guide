@@ -24,6 +24,17 @@ class BootAndBluetoothReceiver : BroadcastReceiver() {
         ) {
             val prefs = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
             val mode = prefs.getString("flutter.device_app_mode", "companionMain")
+            if (action == BluetoothDevice.ACTION_ACL_CONNECTED) {
+                val boundAddr = prefs.getString("flutter.bound_car_bt_address", null)
+                @Suppress("DEPRECATION")
+                val connectedDevice = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+                if (!boundAddr.isNullOrBlank() &&
+                    connectedDevice != null &&
+                    !boundAddr.equals(connectedDevice.address, ignoreCase = true)
+                ) {
+                    return
+                }
+            }
             if (mode == "spareCockpit") {
                 val launchIntent = Intent(context, MainActivity::class.java).apply {
                     addFlags(

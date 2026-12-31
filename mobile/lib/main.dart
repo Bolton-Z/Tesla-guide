@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'cockpit/amap_lane_navi_bridge.dart';
+import 'cockpit/bluetooth_car_controller.dart';
 import 'cockpit/cockpit_kiosk_screen.dart';
 import 'cockpit/device_power_controller.dart';
 import 'cockpit/offline_voice_controller.dart';
@@ -24,6 +26,8 @@ Future<void> main() async {
   final prefs = await SharedPreferences.getInstance();
   final apiClient = CockpitApiClient(baseUrl: kDefaultCloudBaseUrl);
   final modeController = AppModeController(prefs: prefs, apiClient: apiClient);
+  // Auto-bootstrap China-friendly cloud session so every feature works out-of-the-box.
+  unawaited(modeController.bootstrapCloudSession());
   runApp(TeslaCockpitApp(controller: modeController));
 }
 
@@ -40,6 +44,7 @@ class _TeslaCockpitAppState extends State<TeslaCockpitApp> {
   late final AmapLaneNaviBridge _amapBridge;
   late final OfflineVoiceController _voiceController;
   late final DevicePowerController _powerController;
+  late final BluetoothCarController _bluetoothController;
 
   @override
   void initState() {
@@ -47,6 +52,7 @@ class _TeslaCockpitAppState extends State<TeslaCockpitApp> {
     _amapBridge = AmapLaneNaviBridge();
     _voiceController = OfflineVoiceController(amapBridge: _amapBridge);
     _powerController = DevicePowerController();
+    _bluetoothController = BluetoothCarController();
     widget.controller.addListener(_onModeChanged);
   }
 
@@ -55,6 +61,7 @@ class _TeslaCockpitAppState extends State<TeslaCockpitApp> {
     widget.controller.removeListener(_onModeChanged);
     _voiceController.dispose();
     _powerController.dispose();
+    _bluetoothController.dispose();
     super.dispose();
   }
 
@@ -79,9 +86,14 @@ class _TeslaCockpitAppState extends State<TeslaCockpitApp> {
               amapBridge: _amapBridge,
               voiceController: _voiceController,
               powerController: _powerController,
+              bluetoothController: _bluetoothController,
               useNativePlatformView: kUseNativeAmapPlatformView,
             )
-          : CompanionShell(controller: widget.controller),
+          : CompanionShell(
+              controller: widget.controller,
+              amapBridge: _amapBridge,
+              bluetoothController: _bluetoothController,
+            ),
     );
   }
 }

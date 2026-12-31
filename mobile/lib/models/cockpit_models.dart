@@ -299,11 +299,33 @@ class PairingClaimResult {
   final String customToken;
   final String ownerId;
   final String vehicleId;
+  final String? idToken;
+  final String? refreshToken;
 
   const PairingClaimResult({
     required this.customToken,
     required this.ownerId,
     required this.vehicleId,
+    this.idToken,
+    this.refreshToken,
+  });
+}
+
+class MobileAuthSession {
+  final String uid;
+  final String? email;
+  final String idToken;
+  final String? refreshToken;
+  final List<VehicleSummary> vehicles;
+  final EntitlementState? entitlement;
+
+  const MobileAuthSession({
+    required this.uid,
+    required this.email,
+    required this.idToken,
+    required this.refreshToken,
+    this.vehicles = const [],
+    this.entitlement,
   });
 }
 

@@ -4,6 +4,32 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+class DestinationSearchItem {
+  final String name;
+  final String address;
+  final String district;
+  final double lat;
+  final double lng;
+
+  const DestinationSearchItem({
+    required this.name,
+    required this.address,
+    required this.district,
+    required this.lat,
+    required this.lng,
+  });
+
+  factory DestinationSearchItem.fromMap(Map<dynamic, dynamic> map) {
+    return DestinationSearchItem(
+      name: (map['name'] as String?) ?? '',
+      address: (map['address'] as String?) ?? '',
+      district: (map['district'] as String?) ?? '',
+      lat: (map['lat'] as num?)?.toDouble() ?? 0,
+      lng: (map['lng'] as num?)?.toDouble() ?? 0,
+    );
+  }
+}
+
 class AmapLaneNaviBridge {
   static const MethodChannel _channel = MethodChannel('com.twanjia.teslacockpit/amap_navi');
 
@@ -56,6 +82,33 @@ class AmapLaneNaviBridge {
 
   Future<void> onHostLifecycle(String state) async {
     await _invokeSafely('onHostLifecycle', {'state': state});
+  }
+
+  Future<List<DestinationSearchItem>> searchDestination(
+    String keyword, {
+    String city = '',
+  }) async {
+    final trimmed = keyword.trim();
+    if (trimmed.isEmpty) return const [];
+    final callFuture = _channel
+        .invokeMethod<dynamic>('searchDestination', {
+          'keyword': trimmed,
+          'city': city,
+        })
+        .catchError((_) => const <dynamic>[], test: (e) => e is MissingPluginException);
+    final raw = _isFlutterTest
+        ? await Future.any<dynamic>([callFuture, Future<dynamic>.value(const <dynamic>[])])
+        : await callFuture;
+    if (raw is! List) return const [];
+    return raw
+        .whereType<Map<dynamic, dynamic>>()
+        .map(DestinationSearchItem.fromMap)
+        .where((item) => item.name.isNotEmpty && item.lat != 0 && item.lng != 0)
+        .toList();
+  }
+
+  Future<void> openExternalUrl(String url) async {
+    await _invokeSafely('openExternalUri', {'uri': url});
   }
 
   Future<void> openOfficialAmapUriFallback({

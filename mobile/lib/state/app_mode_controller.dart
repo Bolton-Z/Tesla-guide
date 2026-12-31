@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/cockpit_models.dart';
@@ -15,6 +16,7 @@ class AppModeController extends ChangeNotifier {
   static const _prefVehicleIdKey = 'paired_vehicle_id';
   static const _prefAuthTokenKey = 'paired_auth_token';
   static const _prefRefreshTokenKey = 'paired_refresh_token';
+  static const _prefUserEmailKey = 'signed_in_user_email';
 
   final SharedPreferences prefs;
   final CockpitApiClient apiClient;
@@ -25,6 +27,11 @@ class AppModeController extends ChangeNotifier {
   DeviceAppMode _mode = DeviceAppMode.companionMain;
   CockpitPowerState _powerState = CockpitPowerState.awake;
   String? _pairedVehicleId;
+  String? _userEmail;
+  String? _teslaOAuthUrl;
+  String? _teslaVirtualKeyUrl;
+  bool _authBusy = false;
+  String? _authError;
   VehicleSummary? _vehicle;
   ActiveNavDestination? _activeDestination;
   EntitlementState _entitlement = const EntitlementState(
@@ -69,30 +76,6 @@ class AppModeController extends ChangeNotifier {
     ),
   ];
 
-  List<BatterySohPoint> batterySnapshots = const [
-    BatterySohPoint(
-      sohPercent: 99.2,
-      nominalFullPackKwh: 65.47,
-      originalPackKwh: 66.0,
-      equivalentCycles: 12.0,
-      odometerKm: 4200,
-    ),
-    BatterySohPoint(
-      sohPercent: 98.3,
-      nominalFullPackKwh: 64.88,
-      originalPackKwh: 66.0,
-      equivalentCycles: 29.5,
-      odometerKm: 11200,
-    ),
-    BatterySohPoint(
-      sohPercent: 97.5,
-      nominalFullPackKwh: 64.35,
-      originalPackKwh: 66.0,
-      equivalentCycles: 47.3,
-      odometerKm: 18420,
-    ),
-  ];
-
   double peakTariff = 1.08;
   double flatTariff = 0.68;
   double valleyTariff = 0.32;
@@ -109,6 +92,7 @@ class AppModeController extends ChangeNotifier {
       _mode = DeviceAppMode.spareCockpit;
     }
     _pairedVehicleId = prefs.getString(_prefVehicleIdKey);
+    _userEmail = prefs.getString(_prefUserEmailKey);
     final savedToken = prefs.getString(_prefAuthTokenKey);
     if (savedToken != null && savedToken.isNotEmpty) {
       apiClient.authToken = savedToken;
@@ -145,6 +129,13 @@ class AppModeController extends ChangeNotifier {
   String? get entitlementLockReason => _entitlementLockReason;
   String? get syncToastMessage => _syncToastMessage;
   String? get lastGeneratedPairingCode => _lastGeneratedPairingCode;
+  bool get isSignedIn => apiClient.authToken != null && apiClient.authToken!.isNotEmpty;
+  String? get userEmail => _userEmail;
+  String? get teslaOAuthUrl => _teslaOAuthUrl;
+  String? get teslaVirtualKeyUrl =>
+      _teslaVirtualKeyUrl ?? 'https://tesla.cn/_ak/twanjia-cockpit.cloud.run';
+  bool get isAuthBusy => _authBusy;
+  String? get authError => _authError;
 
   String _wsBaseUrl() {
     final base = apiClient.baseUrl;
@@ -175,8 +166,205 @@ class AppModeController extends ChangeNotifier {
       vehicleId: vehicleId,
       mode: _mode,
       onFrame: handleWsFrame,
-      onRefreshToken: () => apiClient.refreshIdToken(),
+      onRefreshToken: () async {
+        final next = await apiClient.refreshIdToken();
+        if (next != null && next.isNotEmpty) {
+          await prefs.setString(_prefAuthTokenKey, next);
+        }
+        return next;
+      },
     );
+  }
+
+  Future<void> _persistSession(MobileAuthSession session) async {
+    apiClient.authToken = session.idToken;
+    await prefs.setString(_prefAuthTokenKey, session.idToken);
+    if (session.refreshToken != null && session.refreshToken!.isNotEmpty) {
+      apiClient.refreshToken = session.refreshToken;
+      await prefs.setString(_prefRefreshTokenKey, session.refreshToken!);
+    }
+    _userEmail = session.email;
+    if (session.email != null && session.email!.isNotEmpty) {
+      await prefs.setString(_prefUserEmailKey, session.email!);
+    } else {
+      await prefs.remove(_prefUserEmailKey);
+    }
+    if (session.entitlement != null) {
+      _entitlement = session.entitlement!;
+      _entitlementLockReason = _entitlement.cockpitNavAllowed
+          ? null
+          : '15 天免费试用或 VIP 会员已到期，车载全屏同步导航已锁定';
+    }
+    if (session.vehicles.isNotEmpty) {
+      _vehicle = session.vehicles.first;
+      _pairedVehicleId = _vehicle!.vehicleId;
+      await prefs.setString(_prefVehicleIdKey, _vehicle!.vehicleId);
+    }
+    _authError = null;
+    notifyListeners();
+  }
+
+  Future<void> bootstrapCloudSession() async {
+    if (_authBusy) return;
+    _authBusy = true;
+    _authError = null;
+    notifyListeners();
+    try {
+      if (isSignedIn) {
+        try {
+          await hydrateFromCloud();
+        } catch (_) {
+          // Token may be expired -> refresh once, else fall back to quick-start
+          final refreshed = await apiClient.refreshIdToken();
+          if (refreshed != null && refreshed.isNotEmpty) {
+            await prefs.setString(_prefAuthTokenKey, refreshed);
+            await hydrateFromCloud();
+          } else {
+            final session = await apiClient.quickStartSignIn();
+            await _persistSession(session);
+            await hydrateFromCloud();
+          }
+        }
+      } else {
+        final session = await apiClient.quickStartSignIn();
+        await _persistSession(session);
+        await hydrateFromCloud();
+      }
+    } catch (e) {
+      _authError = '云端服务连接失败，请检查网络：$e';
+    } finally {
+      _authBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> quickStartSignIn() async {
+    _authBusy = true;
+    _authError = null;
+    notifyListeners();
+    try {
+      final session = await apiClient.quickStartSignIn();
+      await _persistSession(session);
+      await hydrateFromCloud();
+    } catch (e) {
+      _authError = '一键连接失败：$e';
+      rethrow;
+    } finally {
+      _authBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> signUpWithEmail({
+    required String email,
+    required String password,
+  }) async {
+    _authBusy = true;
+    _authError = null;
+    notifyListeners();
+    try {
+      final session = await apiClient.signUpWithEmail(email: email, password: password);
+      await _persistSession(session);
+      await hydrateFromCloud();
+    } catch (e) {
+      _authError = '注册失败：$e';
+      rethrow;
+    } finally {
+      _authBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> signInWithEmail({
+    required String email,
+    required String password,
+  }) async {
+    _authBusy = true;
+    _authError = null;
+    notifyListeners();
+    try {
+      final session = await apiClient.signInWithEmail(email: email, password: password);
+      await _persistSession(session);
+      await hydrateFromCloud();
+    } catch (e) {
+      _authError = '登录失败：$e';
+      rethrow;
+    } finally {
+      _authBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> signOut() async {
+    _wsClient.dispose();
+    apiClient.authToken = null;
+    apiClient.refreshToken = null;
+    _userEmail = null;
+    _pairedVehicleId = null;
+    _lastGeneratedPairingCode = null;
+    _teslaOAuthUrl = null;
+    await prefs.remove(_prefAuthTokenKey);
+    await prefs.remove(_prefRefreshTokenKey);
+    await prefs.remove(_prefUserEmailKey);
+    await prefs.remove(_prefVehicleIdKey);
+    notifyListeners();
+  }
+
+  Future<void> hydrateFromCloud() async {
+    if (!isSignedIn) return;
+    final me = await apiClient.fetchMe();
+    final profileMap = me['profile'] as Map<String, dynamic>?;
+    if (profileMap != null) {
+      final email = profileMap['email'] as String?;
+      if (email != null && email.isNotEmpty) {
+        _userEmail = email;
+        await prefs.setString(_prefUserEmailKey, email);
+      }
+      final tariffMap = profileMap['tariff'] as Map<String, dynamic>?;
+      if (tariffMap != null) {
+        peakTariff = (tariffMap['peakPricePerKwh'] as num?)?.toDouble() ?? peakTariff;
+        flatTariff = (tariffMap['flatPricePerKwh'] as num?)?.toDouble() ?? flatTariff;
+        valleyTariff = (tariffMap['valleyPricePerKwh'] as num?)?.toDouble() ?? valleyTariff;
+      }
+    }
+
+    final entMap = me['entitlement'] as Map<String, dynamic>?;
+    if (entMap != null) {
+      _entitlement = EntitlementState.fromJson(entMap);
+      _entitlementLockReason = _entitlement.cockpitNavAllowed
+          ? null
+          : '15 天免费试用或 VIP 会员已到期，车载全屏同步导航已锁定';
+    }
+
+    final teslaConnect = me['teslaConnect'] as Map<String, dynamic>?;
+    if (teslaConnect != null) {
+      _teslaOAuthUrl = teslaConnect['oauthUrl'] as String?;
+      _teslaVirtualKeyUrl = teslaConnect['virtualKeyUrl'] as String?;
+    }
+
+    final rawVehicles = me['vehicles'] as List<dynamic>? ?? const [];
+    if (rawVehicles.isNotEmpty && rawVehicles.first is Map<String, dynamic>) {
+      _vehicle = VehicleSummary.fromJson(rawVehicles.first as Map<String, dynamic>);
+      _pairedVehicleId = _vehicle!.vehicleId;
+      await prefs.setString(_prefVehicleIdKey, _vehicle!.vehicleId);
+      connectLiveWs();
+
+      try {
+        final reports = await apiClient.fetchReports(vehicleId: _vehicle!.vehicleId);
+        final rawTrips = reports['trips'] as List<dynamic>? ?? const [];
+        if (rawTrips.isNotEmpty) {
+          trips = rawTrips.whereType<Map<String, dynamic>>().map(TripSummaryItem.fromJson).toList();
+        }
+        final rawCharges = reports['chargingSessions'] as List<dynamic>? ?? const [];
+        if (rawCharges.isNotEmpty) {
+          chargingSessions = rawCharges
+              .whereType<Map<String, dynamic>>()
+              .map(ChargingSessionItem.fromJson)
+              .toList();
+        }
+      } catch (_) {}
+    }
+    notifyListeners();
   }
 
   Future<void> setMode(DeviceAppMode nextMode) async {
@@ -188,18 +376,46 @@ class AppModeController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> startDirectDestination({
+    required String name,
+    required double gcjLat,
+    required double gcjLng,
+  }) async {
+    _activeDestination = ActiveNavDestination(
+      rawLat: gcjLat,
+      rawLng: gcjLng,
+      gcjLat: gcjLat,
+      gcjLng: gcjLng,
+      shifted: false,
+      name: name,
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    _syncToastMessage = '正在开启车道级导航：$name';
+    await setMode(DeviceAppMode.spareCockpit);
+  }
+
   Future<void> claimSparePhonePairing(String code) async {
     final result = await apiClient.claimPairingCode(
       code: code,
       deviceId: 'flutter_spare_cockpit',
     );
-    final exchanged = await apiClient.exchangeCustomTokenForIdToken(result.customToken);
+    String finalIdToken;
+    String? finalRefreshToken;
+    if (result.idToken != null && result.idToken!.isNotEmpty) {
+      finalIdToken = result.idToken!;
+      finalRefreshToken = result.refreshToken;
+    } else {
+      final exchanged = await apiClient.exchangeCustomTokenForIdToken(result.customToken);
+      finalIdToken = exchanged.idToken;
+      finalRefreshToken = exchanged.refreshToken;
+    }
     _pairedVehicleId = result.vehicleId;
-    apiClient.authToken = exchanged.idToken;
+    apiClient.authToken = finalIdToken;
     await prefs.setString(_prefVehicleIdKey, result.vehicleId);
-    await prefs.setString(_prefAuthTokenKey, exchanged.idToken);
-    if (exchanged.refreshToken != null && exchanged.refreshToken!.isNotEmpty) {
-      await prefs.setString(_prefRefreshTokenKey, exchanged.refreshToken!);
+    await prefs.setString(_prefAuthTokenKey, finalIdToken);
+    if (finalRefreshToken != null && finalRefreshToken.isNotEmpty) {
+      apiClient.refreshToken = finalRefreshToken;
+      await prefs.setString(_prefRefreshTokenKey, finalRefreshToken);
     }
     if (_vehicle != null) {
       _vehicle = VehicleSummary(
@@ -218,6 +434,30 @@ class AppModeController extends ChangeNotifier {
     }
     await setMode(DeviceAppMode.spareCockpit);
     connectLiveWs();
+  }
+
+  Future<void> bindMyVehicle({
+    required String vin,
+    required String displayName,
+  }) async {
+    final body = await apiClient.bindVehicle(
+      vin: vin.trim().toUpperCase(),
+      displayName: displayName.trim().isEmpty ? '我的 Model Y' : displayName.trim(),
+    );
+    final vehMap = body['vehicle'] as Map<String, dynamic>?;
+    if (vehMap != null) {
+      _vehicle = VehicleSummary.fromJson(vehMap);
+      _pairedVehicleId = _vehicle!.vehicleId;
+      await prefs.setString(_prefVehicleIdKey, _vehicle!.vehicleId);
+    }
+    if (body['oauthUrl'] is String) {
+      _teslaOAuthUrl = body['oauthUrl'] as String;
+    }
+    if (body['virtualKeyUrl'] is String) {
+      _teslaVirtualKeyUrl = body['virtualKeyUrl'] as String;
+    }
+    connectLiveWs();
+    notifyListeners();
   }
 
   Future<void> unbindCurrentVehicle() async {
@@ -251,7 +491,7 @@ class AppModeController extends ChangeNotifier {
   }
 
   Future<String> generateSparePairingCode() async {
-    final vehicleId = _vehicle?.vehicleId ?? 'veh_default';
+    final vehicleId = _pairedVehicleId ?? _vehicle?.vehicleId ?? 'veh_default';
     final code = await apiClient.createPairingCode(vehicleId: vehicleId);
     _lastGeneratedPairingCode = code;
     notifyListeners();
@@ -259,7 +499,7 @@ class AppModeController extends ChangeNotifier {
   }
 
   Future<String> dispatchRemoteCommand(String command, [Map<String, dynamic>? payload]) async {
-    final vehicleId = _vehicle?.vehicleId ?? 'veh_default';
+    final vehicleId = _pairedVehicleId ?? _vehicle?.vehicleId ?? 'veh_default';
     final msg = await apiClient.sendVehicleCommand(
       vehicleId: vehicleId,
       command: command,
